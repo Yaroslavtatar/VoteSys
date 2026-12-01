@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Check, ChevronLeft, ChevronRight, Image as ImageIcon, Maximize2, X } from 'lucide-react';
 import type { PollDTO, PollOptionDTO } from '../types';
+import { thumbUrl } from '../lib/media';
 
 interface PollFeedProps {
   polls: PollDTO[];
@@ -25,6 +26,9 @@ function formatVotesWord(count: number): string {
 
 function GalleryImage({ src, alt }: { src: string | null; alt: string }) {
   const [failed, setFailed] = useState(false);
+  // Сначала пробуем лёгкую миниатюру; если её нет — откатываемся на оригинал
+  const [useOriginal, setUseOriginal] = useState(false);
+  const thumb = thumbUrl(src);
 
   if (!src || failed) {
     return (
@@ -37,12 +41,13 @@ function GalleryImage({ src, alt }: { src: string | null; alt: string }) {
 
   return (
     <img
-      src={src}
+      src={useOriginal || !thumb ? src : thumb}
       alt={alt}
       referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
+      onError={() => (useOriginal || !thumb || thumb === src ? setFailed(true) : setUseOriginal(true))}
       className="h-full w-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.03]"
       loading="lazy"
+      decoding="async"
     />
   );
 }
@@ -411,6 +416,7 @@ export function PollFeed({ polls, filter, votingOptionId, onVote }: PollFeedProp
                   <img
                     src={activeLightboxOption.imageUrl}
                     alt={activeLightboxOption.label}
+                    decoding="async"
                     referrerPolicy="no-referrer"
                     className="max-h-[58vh] w-auto max-w-full rounded-lg object-contain sm:max-h-[64vh]"
                   />

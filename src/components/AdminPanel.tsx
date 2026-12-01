@@ -16,6 +16,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { apiFetch, uploadMediaFile } from '../lib/api';
+import { thumbUrl } from '../lib/media';
 import { TelegramAuthGate } from './TelegramAuthGate';
 import type {
   AdminStatusDTO,
@@ -939,8 +940,15 @@ export function AdminPanel({
                         <div className="sm:col-span-2 flex items-end gap-2">
                           {opt.imageUrl && (
                             <img
-                              src={opt.imageUrl}
+                              src={thumbUrl(opt.imageUrl) || opt.imageUrl}
+                              onError={(e) => {
+                                if (e.currentTarget.src !== new URL(opt.imageUrl, window.location.href).href) {
+                                  e.currentTarget.src = opt.imageUrl;
+                                }
+                              }}
                               alt=""
+                              loading="lazy"
+                              decoding="async"
                               className="h-10 w-12 shrink-0 rounded-lg border border-white/10 object-cover"
                             />
                           )}

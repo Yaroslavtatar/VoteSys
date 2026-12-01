@@ -7,6 +7,7 @@ import type { Request, Response, NextFunction } from 'express';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import { db, initDatabase, UPLOADS_DIR, getSetting, setSetting, setSettingIfUnset } from './server/db.ts';
+import { optimizeUploadedAudio, optimizeUploadedImage } from './server/media.ts';
 import {
   ensureBotIdentity,
   getBotToken,
@@ -45,6 +46,7 @@ initDatabase();
 startTelegramBotPolling();
 
 const PORT = Number(process.env.PORT || 3000);
+const HOST = (process.env.HOST || '0.0.0.0').trim();
 const isProduction = process.env.NODE_ENV === 'production';
 
 const app = express();
@@ -290,7 +292,8 @@ app.get('/media/:filename', (req: Request, res: Response) => {
     res.status(404).json({ error: 'Файл не найден' });
     return;
   }
-  res.sendFile(resolved);
+  // Имена файлов случайные и неизменяемые, поэтому кэшируем надолго
+  res.sendFile(resolved, { maxAge: '365d', immutable: true });
 });
 
 // Apply Origin/CSRF protection to all mutating API requests
@@ -634,20 +637,23 @@ const uploadAudio = multer({
 });
 
 // Admin upload routes
-app.post('/api/admin/upload/image', requireAdmin, uploadImage.single('file'), (req: Request, res: Response) => {
+app.post('/api/admin/upload/image', requireAdmin, uploadImage.single('file'), async (req: Request, res: Response) => {
   if (!req.file) {
     res.status(400).json({ error: 'Допустимы только изображения JPG, PNG, WEBP или GIF до 10 МБ' });
     return;
   }
-  res.json({ url: `/media/${req.file.filename}` });
+  // WebP + миниатюра, удаление EXIF/GPS-метаданных
+  const finalName = await optimizeUploadedImage(req.file.path);
+  res.json({ url: `/media/${finalName}` });
 });
 
-app.post('/api/admin/upload/audio', requireAdmin, uploadAudio.single('file'), (req: Request, res: Response) => {
+app.post('/api/admin/upload/audio', requireAdmin, uploadAudio.single('file'), async (req: Request, res: Response) => {
   if (!req.file) {
     res.status(400).json({ error: 'Допустимы только аудиофайлы MP3, OGG, WAV, M4A или WEBM до 25 МБ' });
     return;
   }
-  res.json({ url: `/media/${req.file.filename}` });
+  const finalName = await optimizeUploadedAudio(req.file.path);
+  res.json({ url: `/media/${finalName}` });
 });
 
 // Admin Polls CRUD
@@ -1030,18 +1036,32 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        maxAge: '7d',
+        setHeaders: (res, filePath) => {
+          const rel = path.relative(distDir, filePath).split(path.sep).join('/');
+          if (rel === 'index.html') {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (rel.startsWith('assets/')) {
+            // Vite добавляет хэш в имя файла — можно кэшировать "навсегда"
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
     app.get('*', (req: Request, res: Response) => {
       if (req.path.startsWith('/api/') || req.path.startsWith('/media/')) {
         res.status(404).json({ error: 'Not found' });
         return;
       }
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`PulseVote server listening on http://0.0.0.0:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`PulseVote server listening on http://${HOST}:${PORT}`);
   });
 }
 
