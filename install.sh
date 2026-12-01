@@ -135,28 +135,59 @@ detect_pkg() {
   command -v systemctl >/dev/null 2>&1 || die "Нужен systemd (systemctl не найден)"
 }
 
-pkg_install() {
+pkg_installed() {
   case "$PKG" in
-    apt) DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@" ;;
-    dnf) dnf install -y "$@" ;;
-    yum) yum install -y "$@" ;;
+    apt) [[ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)" == "install ok installed" ]] ;;
+    *)   rpm -q "$1" >/dev/null 2>&1 ;;
   esac
 }
 
-pkg_update_index() {
-  [[ "$PKG" == "apt" ]] && DEBIAN_FRONTEND=noninteractive apt-get update -y || true
+# Любой apt-get install пытается достроить чужие «зависшие» пакеты (например DKMS-модули),
+# и из-за них падает даже установка уже имеющихся пакетов. Поэтому проверяем dpkg заранее.
+dpkg_healthy() {
+  [[ "$PKG" == "apt" ]] || return 0
+  local bad
+  bad=$(dpkg --audit 2>/dev/null || true)
+  [[ -z "$bad" ]] && return 0
+  err "Менеджер пакетов dpkg в нерабочем состоянии, установка пакетов невозможна:"
+  printf '%s\n' "$bad" | sed 's/^/    /' >&2
+  cat >&2 <<'EOT'
+  Сначала почините систему, затем повторите ./install.sh:
+    sudo dpkg --configure -a
+  Если падает сборка DKMS-модуля с ошибкой про /var/crash/*.crash:
+    sudo rm -f /var/crash/*.crash && sudo dpkg --configure -a
+  Если проблемный пакет вам не нужен, удалите его: sudo apt-get purge <пакет>
+EOT
+  return 1
+}
+
+# Ставит только недостающие пакеты; если всё уже есть, пакетный менеджер не вызывается вообще.
+pkg_install() {
+  local opts=() pkgs=() missing=() a
+  for a in "$@"; do
+    if [[ "$a" == --* ]]; then opts+=("$a"); else pkgs+=("$a"); fi
+  done
+  for a in "${pkgs[@]}"; do pkg_installed "$a" || missing+=("$a"); done
+  (( ${#missing[@]} )) || return 0
+  dpkg_healthy || return 1
+  case "$PKG" in
+    apt)
+      if [[ -z "${APT_UPDATED:-}" ]]; then DEBIAN_FRONTEND=noninteractive apt-get update -y || true; APT_UPDATED=1; fi
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}" ;;
+    dnf) dnf install -y ${opts[@]+"${opts[@]}"} "${missing[@]}" ;;
+    yum) yum install -y ${opts[@]+"${opts[@]}"} "${missing[@]}" ;;
+  esac
 }
 
 node_major() { command -v node >/dev/null 2>&1 && node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0; }
 
 install_dependencies() {
   step "Системные зависимости"
-  pkg_update_index
   case "$PKG" in
-    apt) pkg_install ca-certificates curl git openssl build-essential python3 make g++ gnupg ;;
-    *)   pkg_install ca-certificates curl git openssl gcc-c++ make python3 tar gzip ;;
+    apt) pkg_install ca-certificates curl git openssl build-essential python3 make g++ gnupg || die "Не удалось установить базовые пакеты" ;;
+    *)   pkg_install ca-certificates curl git openssl gcc-c++ make python3 tar gzip || die "Не удалось установить базовые пакеты" ;;
   esac
-  ok "Базовые пакеты установлены"
+  ok "Базовые пакеты на месте"
 
   # ffmpeg нужен только для сжатия WAV → MP3; приложение работает и без него
   if ! command -v ffmpeg >/dev/null 2>&1; then
@@ -173,7 +204,7 @@ install_dependencies() {
       curl -fsSL "https://rpm.nodesource.com/setup_${MIN_NODE_MAJOR}.x" -o "$tmp"
     fi
     bash "$tmp"; rm -f "$tmp"
-    pkg_install nodejs
+    pkg_install nodejs || die "Не удалось установить Node.js"
   fi
   (( $(node_major) >= MIN_NODE_MAJOR )) || die "Нужен Node.js >= ${MIN_NODE_MAJOR}, найден $(node -v 2>/dev/null || echo 'отсутствует')"
   ok "Node.js $(node -v), npm $(npm -v)"
@@ -471,8 +502,12 @@ configure_domain() {
   fi
 
   info "Устанавливаю nginx и certbot"
-  if [[ "$PKG" == "apt" ]]; then pkg_install nginx certbot python3-certbot-nginx
-  else pkg_install nginx certbot python3-certbot-nginx || pkg_install nginx certbot python3-certbot-nginx --enablerepo=epel || warn "certbot не установился (для RHEL нужен репозиторий EPEL)"; fi
+  if [[ "$PKG" == "apt" ]]; then
+    pkg_install nginx certbot python3-certbot-nginx || { err "Не удалось установить nginx/certbot"; return 1; }
+  else
+    pkg_install nginx certbot python3-certbot-nginx || pkg_install nginx certbot python3-certbot-nginx --enablerepo=epel \
+      || { err "Не удалось установить nginx/certbot (для RHEL нужен репозиторий EPEL)"; return 1; }
+  fi
 
   render_nginx "$domain" "$port" >"$NGINX_CONF"
   # Приложение слушает только localhost — снаружи доступно лишь через nginx
