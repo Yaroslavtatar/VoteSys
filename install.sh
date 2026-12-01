@@ -196,6 +196,14 @@ install_dependencies() {
   fi
 
   if (( $(node_major) < MIN_NODE_MAJOR )); then
+    if command -v node >/dev/null 2>&1; then
+      warn "Найден Node.js $(node -v) ($(command -v node)), но нужен >= ${MIN_NODE_MAJOR} (better-sqlite3 13, vite 8)."
+      ask_yn "Установить Node.js ${MIN_NODE_MAJOR}.x системно? Старый не удаляется" y \
+        || die "Нужен Node.js >= ${MIN_NODE_MAJOR}. Обновите его и запустите установку снова"
+    else
+      info "Node.js не найден в PATH пользователя root (${PATH})."
+      info "Если он стоит через nvm/в домашнем каталоге, root и служба его не видят: нужен системный Node.js."
+    fi
     info "Устанавливаю Node.js ${MIN_NODE_MAJOR}.x (NodeSource)"
     local tmp; tmp=$(mktemp)
     if [[ "$PKG" == "apt" ]]; then
