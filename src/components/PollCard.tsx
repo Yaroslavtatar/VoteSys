@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import type { PollDTO, PollOptionDTO, PollType } from '../types';
+import { thumbUrl } from '../lib/media';
 
 export interface VotePayload {
   optionId?: number;
@@ -58,10 +59,28 @@ function formatPointsWord(count: number): string {
   return 'баллов';
 }
 
-function GalleryImage({ src, alt }: { src: string | null; alt: string }) {
+function GalleryImage({
+  src,
+  alt,
+  className = 'h-full w-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.03]',
+  showFallback = true,
+}: {
+  src: string | null;
+  alt: string;
+  className?: string;
+  showFallback?: boolean;
+}) {
   const [failed, setFailed] = useState(false);
+  const [useOriginal, setUseOriginal] = useState(false);
+  const thumb = thumbUrl(src);
+
+  useEffect(() => {
+    setFailed(false);
+    setUseOriginal(false);
+  }, [src]);
 
   if (!src || failed) {
+    if (!showFallback) return null;
     return (
       <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#141926] to-[#0B0F17] p-6 text-center">
         <ImageIcon className="h-8 w-8 text-slate-500" />
@@ -72,12 +91,13 @@ function GalleryImage({ src, alt }: { src: string | null; alt: string }) {
 
   return (
     <img
-      src={src}
+      src={useOriginal || !thumb ? src : thumb}
       alt={alt}
       referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
-      className="h-full w-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.03]"
+      onError={() => (useOriginal || !thumb || thumb === src ? setFailed(true) : setUseOriginal(true))}
+      className={className}
       loading="lazy"
+      decoding="async"
     />
   );
 }
@@ -595,11 +615,14 @@ export function PollCard({
 
                   <div className="relative z-10 flex min-w-0 flex-1 items-center gap-3">
                     {opt.imageUrl && (
-                      <img
-                        src={opt.imageUrl}
-                        alt=""
-                        className="h-10 w-10 shrink-0 rounded-lg border border-white/10 object-cover"
-                      />
+                      <div className="h-10 w-10 shrink-0 overflow-hidden rounded-lg border border-white/10">
+                        <GalleryImage
+                          src={opt.imageUrl}
+                          alt=""
+                          showFallback={false}
+                          className="h-full w-full object-cover"
+                        />
+                      </div>
                     )}
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
@@ -702,15 +725,20 @@ export function PollCard({
                     </span>
 
                     {opt.imageUrl && (
-                      <img
-                        src={opt.imageUrl}
-                        alt=""
+                      <div
                         onClick={(e) => {
                           e.stopPropagation();
                           openOptionInLightbox(opt.id);
                         }}
-                        className="h-10 w-10 shrink-0 rounded-lg border border-white/10 object-cover"
-                      />
+                        className="h-10 w-10 shrink-0 overflow-hidden rounded-lg border border-white/10"
+                      >
+                        <GalleryImage
+                          src={opt.imageUrl}
+                          alt=""
+                          showFallback={false}
+                          className="h-full w-full object-cover"
+                        />
+                      </div>
                     )}
 
                     <div className="min-w-0 flex-1">
@@ -791,7 +819,12 @@ export function PollCard({
                           onClick={() => openOptionInLightbox(opt.id)}
                           className="h-14 w-16 shrink-0 overflow-hidden rounded-lg border border-white/10"
                         >
-                          <img src={opt.imageUrl} alt={opt.label} className="h-full w-full object-cover" />
+                          <GalleryImage
+                            src={opt.imageUrl}
+                            alt={opt.label}
+                            showFallback={false}
+                            className="h-full w-full object-cover"
+                          />
                         </button>
                       )}
                       <div className="min-w-0">
@@ -953,7 +986,12 @@ export function PollCard({
                           onClick={() => openOptionInLightbox(opt.id)}
                           className="h-12 w-14 shrink-0 overflow-hidden rounded-lg border border-white/10"
                         >
-                          <img src={opt.imageUrl} alt={opt.label} className="h-full w-full object-cover" />
+                          <GalleryImage
+                            src={opt.imageUrl}
+                            alt={opt.label}
+                            showFallback={false}
+                            className="h-full w-full object-cover"
+                          />
                         </button>
                       )}
                       <div className="min-w-0">

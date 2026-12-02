@@ -6,10 +6,19 @@ import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
-import { db, initDatabase, UPLOADS_DIR, getSetting, setSetting, setSettingIfUnset } from './server/db.ts';
+import {
+  db,
+  initDatabase,
+  UPLOADS_DIR,
+  getSetting,
+  setSetting,
+  setSettingIfUnset,
+  generateUniqueSlug,
+} from './server/db.ts';
 import { optimizeUploadedAudio, optimizeUploadedImage } from './server/media.ts';
 import {
   ensureBotIdentity,
+  fetchTelegramChatProfile,
   getBotToken,
   getDiscoveredBotUsername,
   isTelegramBotReady,
@@ -32,14 +41,19 @@ import {
 } from './server/auth.ts';
 import type {
   AdminStatusDTO,
+  AdminUserIdentityDTO,
+  AdminUserVoteItem,
   AdminVoteAuditRow,
   BotAuthStartDTO,
   MusicSettingsDTO,
   MusicTrackDTO,
   PollDTO,
   PollOptionDTO,
+  PollStatus,
   PollType,
   TelegramUser,
+  TelegramVerifyResultDTO,
+  UserSelectionDTO,
 } from './src/types.ts';
 
 initDatabase();
@@ -48,6 +62,16 @@ startTelegramBotPolling();
 const PORT = Number(process.env.PORT || 3000);
 const HOST = (process.env.HOST || '0.0.0.0').trim();
 const isProduction = process.env.NODE_ENV === 'production';
+
+const VALID_POLL_TYPES: PollType[] = [
+  'photo_gallery',
+  'standard',
+  'multiple_choice',
+  'rating',
+  'battle',
+  'ranked',
+];
+const VALID_POLL_STATUSES: PollStatus[] = ['active', 'paused', 'ended'];
 
 const app = express();
 app.set('trust proxy', 1);
@@ -72,7 +96,6 @@ function isSafeAssetUrl(url: string | null | undefined): boolean {
   }
 }
 
-// Helper: load Telegram user from request cookie
 function getSessionTelegramUser(req: Request): TelegramUser | null {
   const cookies = parseCookies(req);
   const token = cookies[TG_SESSION_COOKIE];
@@ -189,31 +212,74 @@ function buildMusicSettings(includeInactive: boolean): MusicSettingsDTO {
   return { enabled, autoplay, loop, volume, tracks };
 }
 
-function buildPollsForUser(telegramId: string | null, includeInactive: boolean, forceRevealResults: boolean): PollDTO[] {
-  const pollRows = db
-    .prepare(
-      includeInactive
-        ? 'SELECT id, title, description, type, is_active, allow_vote_change, created_at FROM polls ORDER BY is_active DESC, id DESC'
-        : 'SELECT id, title, description, type, is_active, allow_vote_change, created_at FROM polls WHERE is_active = 1 ORDER BY id DESC'
-    )
-    .all() as Array<{
-    id: number;
-    title: string;
-    description: string | null;
-    type: PollType;
-    is_active: number;
-    allow_vote_change: number;
-    created_at: string;
-  }>;
+interface RawPollRow {
+  id: number;
+  slug: string;
+  title: string;
+  description: string | null;
+  type: PollType;
+  status: PollStatus;
+  is_public_in_feed: number;
+  allow_vote_change: number;
+  max_choices: number;
+  rating_scale: number;
+  created_at: string;
+}
+
+function buildPollsForUser(
+  telegramId: string | null,
+  includeHidden: boolean,
+  forceRevealResults: boolean,
+  slugFilter?: string
+): PollDTO[] {
+  let pollRows: RawPollRow[];
+
+  if (slugFilter !== undefined) {
+    pollRows = db
+      .prepare(
+        `SELECT id, slug, title, description, type, status, is_public_in_feed, allow_vote_change, max_choices, rating_scale, created_at
+         FROM polls WHERE slug = ?`
+      )
+      .all(slugFilter) as RawPollRow[];
+  } else if (includeHidden) {
+    pollRows = db
+      .prepare(
+        `SELECT id, slug, title, description, type, status, is_public_in_feed, allow_vote_change, max_choices, rating_scale, created_at
+         FROM polls
+         ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, id DESC`
+      )
+      .all() as RawPollRow[];
+  } else {
+    pollRows = db
+      .prepare(
+        `SELECT id, slug, title, description, type, status, is_public_in_feed, allow_vote_change, max_choices, rating_scale, created_at
+         FROM polls
+         WHERE is_public_in_feed = 1
+         ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, id DESC`
+      )
+      .all() as RawPollRow[];
+  }
 
   const optionStmt = db.prepare(
     'SELECT id, poll_id, sort_order, display_number, label, subtitle, image_url FROM poll_options WHERE poll_id = ? ORDER BY sort_order ASC, id ASC'
   );
-  const voteCountsStmt = db.prepare(
-    'SELECT option_id, COUNT(*) as cnt FROM votes WHERE poll_id = ? GROUP BY option_id'
+  const voteAggStmt = db.prepare(
+    `SELECT
+       option_id,
+       COUNT(*) as cnt,
+       COALESCE(SUM(value), 0) as sum_val,
+       COALESCE(AVG(value), 0) as avg_val,
+       COALESCE(SUM(CASE WHEN value = 1 THEN 1 ELSE 0 END), 0) as rank1_cnt,
+       COALESCE(SUM(CASE WHEN value = 1 THEN 3 WHEN value = 2 THEN 2 WHEN value = 3 THEN 1 ELSE 0 END), 0) as ranked_points
+     FROM votes
+     WHERE poll_id = ?
+     GROUP BY option_id`
   );
-  const userVoteStmt = db.prepare(
-    'SELECT option_id FROM votes WHERE poll_id = ? AND telegram_id = ?'
+  const totalVotersStmt = db.prepare(
+    'SELECT COUNT(DISTINCT telegram_id) as cnt FROM votes WHERE poll_id = ?'
+  );
+  const userVotesStmt = db.prepare(
+    'SELECT option_id, value FROM votes WHERE poll_id = ? AND telegram_id = ? ORDER BY value ASC, id ASC'
   );
 
   return pollRows.map((p) => {
@@ -227,20 +293,49 @@ function buildPollsForUser(telegramId: string | null, includeInactive: boolean, 
       image_url: string | null;
     }>;
 
-    const userVoteRow = telegramId
-      ? (userVoteStmt.get(p.id, telegramId) as { option_id: number } | undefined)
-      : undefined;
-    const userVoteOptionId = userVoteRow ? userVoteRow.option_id : null;
-    const hasVoted = userVoteOptionId !== null;
-    const revealResults = forceRevealResults || hasVoted;
+    const userVoteRows = telegramId
+      ? (userVotesStmt.all(p.id, telegramId) as Array<{ option_id: number; value: number }>)
+      : [];
 
-    const countsRows = voteCountsStmt.all(p.id) as Array<{ option_id: number; cnt: number }>;
-    const countMap = new Map<number, number>();
+    const userSelections: UserSelectionDTO[] = userVoteRows.map((r) => ({
+      optionId: r.option_id,
+      value: r.value,
+    }));
+    const userVoteOptionId = userSelections.length > 0 ? userSelections[0].optionId : null;
+    const hasVoted = userSelections.length > 0;
+    const resultsRevealed = forceRevealResults || p.status === 'ended' || hasVoted;
+
+    const aggRows = voteAggStmt.all(p.id) as Array<{
+      option_id: number;
+      cnt: number;
+      sum_val: number;
+      avg_val: number;
+      rank1_cnt: number;
+      ranked_points: number;
+    }>;
+
+    const aggMap = new Map<
+      number,
+      { cnt: number; sumVal: number; avgVal: number; rank1Cnt: number; rankedPoints: number }
+    >();
     let totalVotes = 0;
-    for (const row of countsRows) {
-      countMap.set(row.option_id, row.cnt);
+    let totalRankedPoints = 0;
+
+    for (const row of aggRows) {
+      aggMap.set(row.option_id, {
+        cnt: row.cnt,
+        sumVal: row.sum_val,
+        avgVal: row.avg_val,
+        rank1Cnt: row.rank1_cnt,
+        rankedPoints: row.ranked_points,
+      });
       totalVotes += row.cnt;
+      totalRankedPoints += row.ranked_points;
     }
+
+    const votersRow = totalVotersStmt.get(p.id) as { cnt: number } | undefined;
+    const totalVoters = votersRow ? votersRow.cnt : 0;
+    const ratingScale: 5 | 10 = p.rating_scale === 10 ? 10 : 5;
 
     const options: PollOptionDTO[] = rawOptions.map((opt) => {
       const base: PollOptionDTO = {
@@ -252,25 +347,47 @@ function buildPollsForUser(telegramId: string | null, includeInactive: boolean, 
         subtitle: opt.subtitle,
         imageUrl: opt.image_url,
       };
-      if (revealResults) {
-        const count = countMap.get(opt.id) || 0;
+
+      if (resultsRevealed) {
+        const agg = aggMap.get(opt.id);
+        const count = agg ? agg.cnt : 0;
         base.voteCount = count;
-        base.percentage = totalVotes > 0 ? Math.round((count / totalVotes) * 100) : 0;
+
+        if (p.type === 'rating') {
+          const avg = agg ? Math.round(agg.avgVal * 100) / 100 : 0;
+          base.averageScore = avg;
+          base.percentage = ratingScale > 0 ? Math.round((avg / ratingScale) * 100) : 0;
+        } else if (p.type === 'ranked') {
+          const pts = agg ? agg.rankedPoints : 0;
+          base.points = pts;
+          base.firstPlaceCount = agg ? agg.rank1Cnt : 0;
+          base.percentage = totalRankedPoints > 0 ? Math.round((pts / totalRankedPoints) * 100) : 0;
+        } else {
+          base.percentage = totalVotes > 0 ? Math.round((count / totalVotes) * 100) : 0;
+        }
       }
+
       return base;
     });
 
     return {
       id: p.id,
+      slug: p.slug,
       title: p.title,
       description: p.description,
       type: p.type,
-      isActive: p.is_active === 1,
+      status: p.status,
+      isPublicInFeed: p.is_public_in_feed === 1,
       allowVoteChange: p.allow_vote_change === 1,
+      maxChoices: p.max_choices,
+      ratingScale,
       createdAt: p.created_at,
-      totalVotes: revealResults ? totalVotes : 0,
+      totalVoters: resultsRevealed ? totalVoters : 0,
+      totalVotes: resultsRevealed ? totalVotes : 0,
       userVoteOptionId,
+      userSelections,
       hasVoted,
+      resultsRevealed,
       options,
     };
   });
@@ -427,57 +544,167 @@ app.get('/api/polls', requireTelegramUser, (req: Request, res: Response) => {
   res.json({ polls });
 });
 
+app.get('/api/polls/s/:slug', requireTelegramUser, (req: Request, res: Response) => {
+  const tgUser = (req as Request & { tgUser: TelegramUser }).tgUser;
+  const slug = typeof req.params.slug === 'string' ? req.params.slug.trim() : '';
+  if (!slug) {
+    res.status(400).json({ error: 'Некорректная ссылка на опрос' });
+    return;
+  }
+  const found = buildPollsForUser(tgUser.telegramId, true, false, slug);
+  if (found.length === 0) {
+    res.status(404).json({ error: 'Голосование не найдено' });
+    return;
+  }
+  res.json({ poll: found[0] });
+});
+
 app.post('/api/polls/:id/vote', requireTelegramUser, (req: Request, res: Response) => {
   const tgUser = (req as Request & { tgUser: TelegramUser }).tgUser;
   const pollId = Number(req.params.id);
-  const optionId = Number(req.body?.optionId);
 
-  if (!Number.isInteger(pollId) || pollId <= 0 || !Number.isInteger(optionId) || optionId <= 0) {
-    res.status(400).json({ error: 'Некорректные параметры голосования' });
+  if (!Number.isInteger(pollId) || pollId <= 0) {
+    res.status(400).json({ error: 'Некорректный ID опроса' });
     return;
   }
 
   const poll = db
-    .prepare('SELECT id, is_active, allow_vote_change FROM polls WHERE id = ?')
-    .get(pollId) as { id: number; is_active: number; allow_vote_change: number } | undefined;
+    .prepare('SELECT id, type, status, allow_vote_change, max_choices, rating_scale FROM polls WHERE id = ?')
+    .get(pollId) as
+    | {
+        id: number;
+        type: PollType;
+        status: PollStatus;
+        allow_vote_change: number;
+        max_choices: number;
+        rating_scale: number;
+      }
+    | undefined;
 
   if (!poll) {
     res.status(404).json({ error: 'Опрос не найден' });
     return;
   }
-  if (poll.is_active !== 1) {
-    res.status(403).json({ error: 'Голосование по этому опросу закрыто' });
+  if (poll.status === 'paused') {
+    res.status(403).json({ error: 'Голосование временно приостановлено администратором' });
+    return;
+  }
+  if (poll.status === 'ended') {
+    res.status(403).json({ error: 'Голосование уже завершено' });
     return;
   }
 
-  const option = db
-    .prepare('SELECT id FROM poll_options WHERE id = ? AND poll_id = ?')
-    .get(optionId, pollId) as { id: number } | undefined;
+  const existingVotes = db
+    .prepare('SELECT id, created_at FROM votes WHERE poll_id = ? AND telegram_id = ?')
+    .all(pollId, tgUser.telegramId) as Array<{ id: number; created_at: string }>;
 
-  if (!option) {
-    res.status(404).json({ error: 'Вариант ответа не найден в этом опросе' });
-    return;
-  }
-
-  const existingVote = db
-    .prepare('SELECT id, option_id FROM votes WHERE poll_id = ? AND telegram_id = ?')
-    .get(pollId, tgUser.telegramId) as { id: number; option_id: number } | undefined;
-
-  if (existingVote && poll.allow_vote_change !== 1) {
+  if (existingVotes.length > 0 && poll.allow_vote_change !== 1) {
     res.status(409).json({ error: 'Вы уже проголосовали в этом опросе; изменение выбора отключено' });
     return;
   }
 
-  const now = new Date().toISOString();
-  db.prepare(
-    `INSERT INTO votes (poll_id, option_id, telegram_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(poll_id, telegram_id) DO UPDATE SET
-       option_id = excluded.option_id,
-       updated_at = excluded.updated_at`
-  ).run(pollId, optionId, tgUser.telegramId, now, now);
+  const validOptions = db
+    .prepare('SELECT id FROM poll_options WHERE poll_id = ?')
+    .all(pollId) as Array<{ id: number }>;
+  const validOptionIds = new Set(validOptions.map((o) => o.id));
 
-  const updated = buildPollsForUser(tgUser.telegramId, false, false).find((p) => p.id === pollId);
+  let entriesToSave: Array<{ optionId: number; value: number }> = [];
+
+  if (poll.type === 'photo_gallery' || poll.type === 'standard' || poll.type === 'battle') {
+    const optionId = Number(req.body?.optionId);
+    if (!Number.isInteger(optionId) || !validOptionIds.has(optionId)) {
+      res.status(400).json({ error: 'Выберите корректный вариант ответа' });
+      return;
+    }
+    entriesToSave = [{ optionId, value: 1 }];
+  } else if (poll.type === 'multiple_choice') {
+    const rawIds = Array.isArray(req.body?.optionIds) ? (req.body.optionIds as unknown[]) : [];
+    const uniqueIds = Array.from(
+      new Set(rawIds.map((v) => Number(v)).filter((n) => Number.isInteger(n) && validOptionIds.has(n)))
+    );
+    if (uniqueIds.length === 0) {
+      res.status(400).json({ error: 'Выберите хотя бы один вариант ответа' });
+      return;
+    }
+    if (uniqueIds.length > poll.max_choices) {
+      res.status(400).json({ error: `Можно выбрать не более ${poll.max_choices} вариантов` });
+      return;
+    }
+    entriesToSave = uniqueIds.map((optionId) => ({ optionId, value: 1 }));
+  } else if (poll.type === 'rating') {
+    const rawRatings = Array.isArray(req.body?.ratings) ? (req.body.ratings as unknown[]) : [];
+    const seen = new Set<number>();
+    const scale = poll.rating_scale === 10 ? 10 : 5;
+
+    for (const item of rawRatings) {
+      if (!item || typeof item !== 'object') continue;
+      const optionId = Number((item as { optionId?: unknown }).optionId);
+      const score = Number((item as { score?: unknown }).score);
+      if (
+        !Number.isInteger(optionId) ||
+        !validOptionIds.has(optionId) ||
+        seen.has(optionId) ||
+        !Number.isInteger(score) ||
+        score < 1 ||
+        score > scale
+      ) {
+        res.status(400).json({ error: `Укажите корректные оценки от 1 до ${scale}` });
+        return;
+      }
+      seen.add(optionId);
+      entriesToSave.push({ optionId, value: score });
+    }
+    if (entriesToSave.length === 0) {
+      res.status(400).json({ error: 'Поставьте оценку хотя бы одному варианту' });
+      return;
+    }
+  } else if (poll.type === 'ranked') {
+    const rawRanks = Array.isArray(req.body?.ranks) ? (req.body.ranks as unknown[]) : [];
+    const maxRank = Math.min(3, validOptionIds.size);
+    const seenOptions = new Set<number>();
+    const seenRanks = new Set<number>();
+
+    for (const item of rawRanks) {
+      if (!item || typeof item !== 'object') continue;
+      const optionId = Number((item as { optionId?: unknown }).optionId);
+      const rank = Number((item as { rank?: unknown }).rank);
+      if (
+        !Number.isInteger(optionId) ||
+        !validOptionIds.has(optionId) ||
+        seenOptions.has(optionId) ||
+        !Number.isInteger(rank) ||
+        rank < 1 ||
+        rank > maxRank ||
+        seenRanks.has(rank)
+      ) {
+        res.status(400).json({ error: `Распределите уникальные места от 1 до ${maxRank}` });
+        return;
+      }
+      seenOptions.add(optionId);
+      seenRanks.add(rank);
+      entriesToSave.push({ optionId, value: rank });
+    }
+    if (entriesToSave.length === 0) {
+      res.status(400).json({ error: 'Выберите хотя бы одно призовое место' });
+      return;
+    }
+  }
+
+  const now = new Date().toISOString();
+  const originalCreatedAt = existingVotes.length > 0 ? existingVotes[0].created_at : now;
+
+  db.transaction(() => {
+    db.prepare('DELETE FROM votes WHERE poll_id = ? AND telegram_id = ?').run(pollId, tgUser.telegramId);
+    const insertVote = db.prepare(
+      `INSERT INTO votes (poll_id, option_id, telegram_id, value, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    );
+    for (const entry of entriesToSave) {
+      insertVote.run(pollId, entry.optionId, tgUser.telegramId, entry.value, originalCreatedAt, now);
+    }
+  })();
+
+  const updated = buildPollsForUser(tgUser.telegramId, true, false).find((p) => p.id === pollId);
   res.json({ poll: updated });
 });
 
@@ -642,7 +869,6 @@ app.post('/api/admin/upload/image', requireAdmin, uploadImage.single('file'), as
     res.status(400).json({ error: 'Допустимы только изображения JPG, PNG, WEBP или GIF до 10 МБ' });
     return;
   }
-  // WebP + миниатюра, удаление EXIF/GPS-метаданных
   const finalName = await optimizeUploadedImage(req.file.path);
   res.json({ url: `/media/${finalName}` });
 });
@@ -670,58 +896,127 @@ interface IncomingPollOption {
   imageUrl?: string | null;
 }
 
+function validateIncomingOptions(
+  rawOptions: IncomingPollOption[],
+  pollType: PollType
+): { ok: true; normalized: Array<{ id?: number; displayNumber: string; label: string; subtitle: string | null; imageUrl: string | null }> } | { ok: false; error: string } {
+  if (rawOptions.length < 2) {
+    return { ok: false, error: 'Добавьте минимум 2 варианта ответа' };
+  }
+  if (pollType === 'battle' && rawOptions.length !== 2) {
+    return { ok: false, error: 'В баттле 1 на 1 должно быть ровно 2 варианта ответа' };
+  }
+
+  const normalized: Array<{
+    id?: number;
+    displayNumber: string;
+    label: string;
+    subtitle: string | null;
+    imageUrl: string | null;
+  }> = [];
+
+  for (let idx = 0; idx < rawOptions.length; idx++) {
+    const opt = rawOptions[idx];
+    if (!opt || typeof opt.label !== 'string' || !opt.label.trim()) {
+      return { ok: false, error: 'Каждый вариант должен содержать описание или название' };
+    }
+    const imageUrl = typeof opt.imageUrl === 'string' && opt.imageUrl.trim() ? opt.imageUrl.trim() : null;
+    if (imageUrl && !isSafeAssetUrl(imageUrl)) {
+      return { ok: false, error: 'Недопустимая ссылка на изображение' };
+    }
+    const displayNumber =
+      typeof opt.displayNumber === 'string' && opt.displayNumber.trim()
+        ? opt.displayNumber.trim().slice(0, 16)
+        : pollType === 'battle'
+          ? idx === 0
+            ? 'A'
+            : 'B'
+          : String(idx + 1);
+    const label = opt.label.trim().slice(0, 200);
+    const subtitle = typeof opt.subtitle === 'string' && opt.subtitle.trim() ? opt.subtitle.trim().slice(0, 280) : null;
+
+    normalized.push({
+      id: typeof opt.id === 'number' && Number.isInteger(opt.id) && opt.id > 0 ? opt.id : undefined,
+      displayNumber,
+      label,
+      subtitle,
+      imageUrl,
+    });
+  }
+
+  return { ok: true, normalized };
+}
+
 app.post('/api/admin/polls', requireAdmin, (req: Request, res: Response) => {
   const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
-  const description = typeof req.body?.description === 'string' ? req.body.description.trim() : null;
-  const type: PollType = req.body?.type === 'photo_gallery' ? 'photo_gallery' : 'standard';
+  const description =
+    typeof req.body?.description === 'string' && req.body.description.trim()
+      ? req.body.description.trim()
+      : null;
+
+  const requestedType = req.body?.type;
+  const type: PollType = VALID_POLL_TYPES.includes(requestedType) ? requestedType : 'standard';
+
+  let status: PollStatus = 'active';
+  if (VALID_POLL_STATUSES.includes(req.body?.status)) {
+    status = req.body.status;
+  } else if (req.body?.isActive === false) {
+    status = 'ended';
+  }
+
+  const isPublicInFeed = req.body?.isPublicInFeed !== false;
   const allowVoteChange = req.body?.allowVoteChange !== false;
-  const isActive = req.body?.isActive !== false;
   const rawOptions = Array.isArray(req.body?.options) ? (req.body.options as IncomingPollOption[]) : [];
 
   if (!title || title.length > 200) {
     res.status(400).json({ error: 'Укажите название опроса (до 200 символов)' });
     return;
   }
-  if (rawOptions.length < 2) {
-    res.status(400).json({ error: 'Добавьте минимум 2 варианта ответа' });
+
+  const optionsCheck = validateIncomingOptions(rawOptions, type);
+  if (!optionsCheck.ok) {
+    res.status(400).json({ error: optionsCheck.error });
     return;
   }
 
-  for (const opt of rawOptions) {
-    if (!opt || typeof opt.label !== 'string' || !opt.label.trim()) {
-      res.status(400).json({ error: 'Каждый вариант должен содержать описание или название' });
-      return;
-    }
-    if (opt.imageUrl && !isSafeAssetUrl(opt.imageUrl)) {
-      res.status(400).json({ error: 'Недопустимая ссылка на изображение' });
-      return;
-    }
-  }
+  const requestedSlug = typeof req.body?.slug === 'string' ? req.body.slug.trim() : '';
+  const slug = generateUniqueSlug(requestedSlug || title);
 
+  const rawMaxChoices = Number(req.body?.maxChoices);
+  const maxChoices =
+    type === 'multiple_choice' && Number.isInteger(rawMaxChoices)
+      ? Math.max(1, Math.min(optionsCheck.normalized.length, rawMaxChoices))
+      : type === 'multiple_choice'
+        ? Math.min(3, optionsCheck.normalized.length)
+        : 1;
+
+  const ratingScale: 5 | 10 = req.body?.ratingScale === 10 ? 10 : 5;
   const now = new Date().toISOString();
+
   const insertPoll = db.prepare(
-    'INSERT INTO polls (title, description, type, is_active, allow_vote_change, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+    `INSERT INTO polls (slug, title, description, type, status, is_public_in_feed, allow_vote_change, max_choices, rating_scale, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
   const insertOption = db.prepare(
     'INSERT INTO poll_options (poll_id, sort_order, display_number, label, subtitle, image_url) VALUES (?, ?, ?, ?, ?, ?)'
   );
 
   const createdId = db.transaction(() => {
-    const info = insertPoll.run(title, description, type, isActive ? 1 : 0, allowVoteChange ? 1 : 0, now);
+    const info = insertPoll.run(
+      slug,
+      title,
+      description,
+      type,
+      status,
+      isPublicInFeed ? 1 : 0,
+      allowVoteChange ? 1 : 0,
+      maxChoices,
+      ratingScale,
+      now
+    );
     const pollId = Number(info.lastInsertRowid);
-    rawOptions.forEach((opt, idx) => {
-      const displayNum =
-        typeof opt.displayNumber === 'string' && opt.displayNumber.trim()
-          ? opt.displayNumber.trim().slice(0, 16)
-          : String(idx + 1);
-      insertOption.run(
-        pollId,
-        idx,
-        displayNum,
-        opt.label.trim().slice(0, 200),
-        opt.subtitle ? opt.subtitle.trim().slice(0, 280) : null,
-        opt.imageUrl ? opt.imageUrl.trim() : null
-      );
+    optionsCheck.normalized.forEach((opt, idx) => {
+      insertOption.run(pollId, idx, opt.displayNumber, opt.label, opt.subtitle, opt.imageUrl);
     });
     return pollId;
   })();
@@ -737,9 +1032,12 @@ app.patch('/api/admin/polls/:id', requireAdmin, (req: Request, res: Response) =>
     return;
   }
 
-  const existing = db.prepare('SELECT id, title, description, type, is_active, allow_vote_change FROM polls WHERE id = ?').get(pollId) as
-    | { id: number; title: string; description: string | null; type: PollType; is_active: number; allow_vote_change: number }
-    | undefined;
+  const existing = db
+    .prepare(
+      `SELECT id, slug, title, description, type, status, is_public_in_feed, allow_vote_change, max_choices, rating_scale
+       FROM polls WHERE id = ?`
+    )
+    .get(pollId) as RawPollRow | undefined;
 
   if (!existing) {
     res.status(404).json({ error: 'Опрос не найден' });
@@ -747,13 +1045,37 @@ app.patch('/api/admin/polls/:id', requireAdmin, (req: Request, res: Response) =>
   }
 
   const nextTitle = typeof req.body?.title === 'string' ? req.body.title.trim() : existing.title;
+  if (!nextTitle || nextTitle.length > 200) {
+    res.status(400).json({ error: 'Название опроса должно быть от 1 до 200 символов' });
+    return;
+  }
+
   const nextDesc =
     req.body?.description !== undefined
-      ? typeof req.body.description === 'string'
+      ? typeof req.body.description === 'string' && req.body.description.trim()
         ? req.body.description.trim()
         : null
       : existing.description;
-  const nextActive = typeof req.body?.isActive === 'boolean' ? (req.body.isActive ? 1 : 0) : existing.is_active;
+
+  let nextStatus: PollStatus = existing.status;
+  if (VALID_POLL_STATUSES.includes(req.body?.status)) {
+    nextStatus = req.body.status;
+  } else if (typeof req.body?.isActive === 'boolean') {
+    nextStatus = req.body.isActive ? 'active' : 'ended';
+  }
+
+  const nextSlug =
+    typeof req.body?.slug === 'string' && req.body.slug.trim()
+      ? generateUniqueSlug(req.body.slug.trim(), pollId)
+      : existing.slug;
+
+  const nextPublicInFeed =
+    typeof req.body?.isPublicInFeed === 'boolean'
+      ? req.body.isPublicInFeed
+        ? 1
+        : 0
+      : existing.is_public_in_feed;
+
   const nextAllowChange =
     typeof req.body?.allowVoteChange === 'boolean'
       ? req.body.allowVoteChange
@@ -761,25 +1083,62 @@ app.patch('/api/admin/polls/:id', requireAdmin, (req: Request, res: Response) =>
         : 0
       : existing.allow_vote_change;
 
-  if (!nextTitle) {
-    res.status(400).json({ error: 'Название опроса не может быть пустым' });
-    return;
+  const nextRatingScale: 5 | 10 =
+    req.body?.ratingScale !== undefined
+      ? req.body.ratingScale === 10
+        ? 10
+        : 5
+      : existing.rating_scale === 10
+        ? 10
+        : 5;
+
+  let validatedOptions: Array<{
+    id?: number;
+    displayNumber: string;
+    label: string;
+    subtitle: string | null;
+    imageUrl: string | null;
+  }> | null = null;
+
+  if (Array.isArray(req.body?.options)) {
+    const check = validateIncomingOptions(req.body.options as IncomingPollOption[], existing.type);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    validatedOptions = check.normalized;
   }
 
+  const optionCountForChoices = validatedOptions
+    ? validatedOptions.length
+    : (db.prepare('SELECT COUNT(*) as cnt FROM poll_options WHERE poll_id = ?').get(pollId) as { cnt: number }).cnt;
+
+  const rawMaxChoices = Number(req.body?.maxChoices);
+  const nextMaxChoices =
+    existing.type === 'multiple_choice'
+      ? Number.isInteger(rawMaxChoices)
+        ? Math.max(1, Math.min(Math.max(1, optionCountForChoices), rawMaxChoices))
+        : Math.max(1, Math.min(Math.max(1, optionCountForChoices), existing.max_choices))
+      : existing.max_choices;
+
   db.transaction(() => {
-    db.prepare('UPDATE polls SET title = ?, description = ?, is_active = ?, allow_vote_change = ? WHERE id = ?').run(
+    db.prepare(
+      `UPDATE polls
+       SET slug = ?, title = ?, description = ?, status = ?, is_public_in_feed = ?, allow_vote_change = ?, max_choices = ?, rating_scale = ?
+       WHERE id = ?`
+    ).run(
+      nextSlug,
       nextTitle,
       nextDesc,
-      nextActive,
+      nextStatus,
+      nextPublicInFeed,
       nextAllowChange,
+      nextMaxChoices,
+      nextRatingScale,
       pollId
     );
 
-    if (Array.isArray(req.body?.options)) {
-      const incoming = req.body.options as IncomingPollOption[];
-      if (incoming.length < 2) {
-        throw new Error('Минимум 2 варианта ответа');
-      }
+    if (validatedOptions) {
       const existingOpts = db
         .prepare('SELECT id FROM poll_options WHERE poll_id = ?')
         .all(pollId) as Array<{ id: number }>;
@@ -793,24 +1152,12 @@ app.patch('/api/admin/polls/:id', requireAdmin, (req: Request, res: Response) =>
         'INSERT INTO poll_options (poll_id, sort_order, display_number, label, subtitle, image_url) VALUES (?, ?, ?, ?, ?, ?)'
       );
 
-      incoming.forEach((opt, idx) => {
-        if (opt.imageUrl && !isSafeAssetUrl(opt.imageUrl)) {
-          throw new Error('Недопустимая ссылка на изображение');
-        }
-        const displayNum =
-          typeof opt.displayNumber === 'string' && opt.displayNumber.trim()
-            ? opt.displayNumber.trim().slice(0, 16)
-            : String(idx + 1);
-        const label = (opt.label || '').trim().slice(0, 200);
-        if (!label) throw new Error('Пустое название варианта');
-        const subtitle = opt.subtitle ? opt.subtitle.trim().slice(0, 280) : null;
-        const imageUrl = opt.imageUrl ? opt.imageUrl.trim() : null;
-
+      validatedOptions.forEach((opt, idx) => {
         if (opt.id && existingIds.has(opt.id)) {
           keptIds.add(opt.id);
-          updateOpt.run(idx, displayNum, label, subtitle, imageUrl, opt.id, pollId);
+          updateOpt.run(idx, opt.displayNumber, opt.label, opt.subtitle, opt.imageUrl, opt.id, pollId);
         } else {
-          insertOpt.run(pollId, idx, displayNum, label, subtitle, imageUrl);
+          insertOpt.run(pollId, idx, opt.displayNumber, opt.label, opt.subtitle, opt.imageUrl);
         }
       });
 
@@ -847,10 +1194,13 @@ function queryAuditRows(pollIdFilter: number | null): AdminVoteAuditRow[] {
     SELECT
       v.id as voteId,
       v.poll_id as pollId,
+      p.slug as pollSlug,
       p.title as pollTitle,
+      p.type as pollType,
       v.option_id as optionId,
       o.display_number as displayNumber,
       o.label as optionLabel,
+      v.value as voteValue,
       u.telegram_id as telegramId,
       u.username as username,
       u.first_name as firstName,
@@ -863,14 +1213,17 @@ function queryAuditRows(pollIdFilter: number | null): AdminVoteAuditRow[] {
     JOIN users u ON u.telegram_id = v.telegram_id
   `;
   if (pollIdFilter !== null) {
-    return db.prepare(`${baseSql} WHERE v.poll_id = ? ORDER BY v.updated_at DESC`).all(pollIdFilter) as AdminVoteAuditRow[];
+    return db
+      .prepare(`${baseSql} WHERE v.poll_id = ? ORDER BY v.updated_at DESC, v.id DESC`)
+      .all(pollIdFilter) as AdminVoteAuditRow[];
   }
-  return db.prepare(`${baseSql} ORDER BY v.updated_at DESC`).all() as AdminVoteAuditRow[];
+  return db.prepare(`${baseSql} ORDER BY v.updated_at DESC, v.id DESC`).all() as AdminVoteAuditRow[];
 }
 
 app.get('/api/admin/audit', requireAdmin, (req: Request, res: Response) => {
   const pollIdParam = req.query.pollId ? Number(req.query.pollId) : null;
-  const pollIdFilter = pollIdParam && Number.isInteger(pollIdParam) && pollIdParam > 0 ? pollIdParam : null;
+  const pollIdFilter =
+    pollIdParam && Number.isInteger(pollIdParam) && pollIdParam > 0 ? pollIdParam : null;
   const rows = queryAuditRows(pollIdFilter);
   res.json({ rows });
 });
@@ -897,28 +1250,37 @@ function csvCell(value: string | number | null | undefined): string {
 
 app.get('/api/admin/audit/export.csv', requireAdmin, (req: Request, res: Response) => {
   const pollIdParam = req.query.pollId ? Number(req.query.pollId) : null;
-  const pollIdFilter = pollIdParam && Number.isInteger(pollIdParam) && pollIdParam > 0 ? pollIdParam : null;
+  const pollIdFilter =
+    pollIdParam && Number.isInteger(pollIdParam) && pollIdParam > 0 ? pollIdParam : null;
   const rows = queryAuditRows(pollIdFilter);
 
   const header = [
     'Vote ID',
     'Poll ID',
+    'Poll Slug',
     'Poll Title',
+    'Poll Type',
     'Option #',
     'Option Label',
+    'Vote Value',
     'Telegram ID',
     'Username',
     'Name',
     'Voted At',
-  ].map(csvCell).join(',');
+  ]
+    .map(csvCell)
+    .join(',');
 
   const lines = rows.map((r) =>
     [
       r.voteId,
       r.pollId,
+      r.pollSlug,
       r.pollTitle,
+      r.pollType,
       r.displayNumber,
       r.optionLabel,
+      r.voteValue,
       r.telegramId,
       r.username ? `@${r.username}` : '',
       [r.firstName, r.lastName].filter(Boolean).join(' '),
@@ -932,6 +1294,168 @@ app.get('/api/admin/audit/export.csv', requireAdmin, (req: Request, res: Respons
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="pulsevote-audit.csv"');
   res.send(csvContent);
+});
+
+// Admin Users & Identity Verification
+app.get('/api/admin/users', requireAdmin, (_req: Request, res: Response) => {
+  const userRows = db
+    .prepare(
+      `SELECT telegram_id, username, first_name, last_name, created_at, last_login_at
+       FROM users
+       ORDER BY last_login_at DESC, created_at DESC`
+    )
+    .all() as Array<{
+    telegram_id: string;
+    username: string | null;
+    first_name: string;
+    last_name: string | null;
+    created_at: string;
+    last_login_at: string;
+  }>;
+
+  const voteRows = db
+    .prepare(
+      `SELECT
+         v.id as voteId,
+         v.telegram_id as telegramId,
+         v.poll_id as pollId,
+         p.slug as pollSlug,
+         p.title as pollTitle,
+         p.type as pollType,
+         p.status as pollStatus,
+         v.option_id as optionId,
+         o.display_number as displayNumber,
+         o.label as optionLabel,
+         o.image_url as optionImageUrl,
+         v.value as voteValue,
+         v.updated_at as updatedAt
+       FROM votes v
+       JOIN polls p ON p.id = v.poll_id
+       JOIN poll_options o ON o.id = v.option_id
+       ORDER BY v.updated_at DESC, v.id DESC`
+    )
+    .all() as Array<AdminUserVoteItem & { telegramId: string }>;
+
+  const votesByUser = new Map<string, AdminUserVoteItem[]>();
+  for (const v of voteRows) {
+    const list = votesByUser.get(v.telegramId) || [];
+    list.push({
+      voteId: v.voteId,
+      pollId: v.pollId,
+      pollSlug: v.pollSlug,
+      pollTitle: v.pollTitle,
+      pollType: v.pollType,
+      pollStatus: v.pollStatus,
+      optionId: v.optionId,
+      displayNumber: v.displayNumber,
+      optionLabel: v.optionLabel,
+      optionImageUrl: v.optionImageUrl,
+      voteValue: v.voteValue,
+      updatedAt: v.updatedAt,
+    });
+    votesByUser.set(v.telegramId, list);
+  }
+
+  const users: AdminUserIdentityDTO[] = userRows.map((u) => {
+    const userVotes = votesByUser.get(u.telegram_id) || [];
+    const distinctPolls = new Set(userVotes.map((v) => v.pollId));
+    return {
+      telegramId: u.telegram_id,
+      username: u.username,
+      firstName: u.first_name,
+      lastName: u.last_name,
+      createdAt: u.created_at,
+      lastLoginAt: u.last_login_at,
+      pollsCount: distinctPolls.size,
+      votesCount: userVotes.length,
+      votes: userVotes,
+    };
+  });
+
+  res.json({ users });
+});
+
+app.post('/api/admin/users/:telegramId/verify-tg', requireAdmin, async (req: Request, res: Response) => {
+  const telegramId = typeof req.params.telegramId === 'string' ? req.params.telegramId.trim() : '';
+  if (!/^\d+$/.test(telegramId)) {
+    res.status(400).json({ error: 'Некорректный Telegram ID' });
+    return;
+  }
+
+  const stored = db
+    .prepare('SELECT telegram_id, username, first_name, last_name FROM users WHERE telegram_id = ?')
+    .get(telegramId) as
+    | { telegram_id: string; username: string | null; first_name: string; last_name: string | null }
+    | undefined;
+
+  if (!stored) {
+    res.status(404).json({ error: 'Пользователь не найден' });
+    return;
+  }
+
+  const profile = await fetchTelegramChatProfile(telegramId);
+  const checkedAt = new Date().toISOString();
+  const changedFields: string[] = [];
+
+  if (profile.reachable) {
+    const nextUsername = profile.username;
+    const nextFirstName = profile.firstName || stored.first_name;
+    const nextLastName = profile.lastName;
+
+    if ((stored.username || null) !== (nextUsername || null)) {
+      changedFields.push('username');
+    }
+    if (stored.first_name !== nextFirstName) {
+      changedFields.push('firstName');
+    }
+    if ((stored.last_name || null) !== (nextLastName || null)) {
+      changedFields.push('lastName');
+    }
+
+    if (changedFields.length > 0) {
+      db.prepare('UPDATE users SET username = ?, first_name = ?, last_name = ? WHERE telegram_id = ?').run(
+        nextUsername,
+        nextFirstName,
+        nextLastName,
+        telegramId
+      );
+    }
+  }
+
+  const result: TelegramVerifyResultDTO = {
+    reachable: profile.reachable,
+    checkedAt,
+    telegramId: profile.telegramId,
+    username: profile.username,
+    firstName: profile.firstName,
+    lastName: profile.lastName,
+    bio: profile.bio,
+    hasPrivateForwards: profile.hasPrivateForwards,
+    changedFields,
+    errorMessage: profile.errorMessage,
+  };
+  res.json({ verification: result });
+});
+
+app.delete('/api/admin/users/:telegramId/votes', requireAdmin, (req: Request, res: Response) => {
+  const telegramId = typeof req.params.telegramId === 'string' ? req.params.telegramId.trim() : '';
+  if (!/^\d+$/.test(telegramId)) {
+    res.status(400).json({ error: 'Некорректный Telegram ID' });
+    return;
+  }
+
+  const pollIdParam = req.query.pollId ? Number(req.query.pollId) : null;
+  if (pollIdParam !== null && (!Number.isInteger(pollIdParam) || pollIdParam <= 0)) {
+    res.status(400).json({ error: 'Некорректный ID опроса' });
+    return;
+  }
+
+  const info =
+    pollIdParam !== null
+      ? db.prepare('DELETE FROM votes WHERE telegram_id = ? AND poll_id = ?').run(telegramId, pollIdParam)
+      : db.prepare('DELETE FROM votes WHERE telegram_id = ?').run(telegramId);
+
+  res.json({ ok: true, deletedCount: info.changes });
 });
 
 // Admin Music Manager
@@ -1026,6 +1550,21 @@ app.delete('/api/admin/music/tracks/:id', requireAdmin, (req: Request, res: Resp
   res.json({ music: buildMusicSettings(true) });
 });
 
+// JSON error handler for API routes (prevents HTML 500 on multer or body parse errors)
+app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('API error:', err);
+  if (err instanceof multer.MulterError) {
+    const msg =
+      err.code === 'LIMIT_FILE_SIZE'
+        ? 'Файл превышает максимально допустимый размер'
+        : `Ошибка загрузки файла (${err.message})`;
+    res.status(400).json({ error: msg });
+    return;
+  }
+  const message = err instanceof Error ? err.message : 'Внутренняя ошибка сервера';
+  res.status(500).json({ error: message });
+});
+
 // Start Vite dev middleware or static production serving
 async function startServer(): Promise<void> {
   if (!isProduction) {
@@ -1044,7 +1583,6 @@ async function startServer(): Promise<void> {
           if (rel === 'index.html') {
             res.setHeader('Cache-Control', 'no-cache');
           } else if (rel.startsWith('assets/')) {
-            // Vite добавляет хэш в имя файла — можно кэшировать "навсегда"
             res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
           }
         },

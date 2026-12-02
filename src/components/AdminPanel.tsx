@@ -3,29 +3,46 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Copy,
   Download,
   Edit3,
+  ExternalLink,
   ImagePlus,
+  Link2,
   Lock,
   Music,
+  PauseCircle,
+  PlayCircle,
   Plus,
+  RefreshCw,
   Search,
   ShieldAlert,
+  ShieldCheck,
+  StopCircle,
   Trash2,
   Upload,
+  UserCheck,
+  Users,
+  X,
 } from 'lucide-react';
 import { apiFetch, uploadMediaFile } from '../lib/api';
 import { thumbUrl } from '../lib/media';
 import { TelegramAuthGate } from './TelegramAuthGate';
 import type {
   AdminStatusDTO,
+  AdminUserIdentityDTO,
   AdminVoteAuditRow,
   MusicSettingsDTO,
   MusicTrackDTO,
   PollDTO,
+  PollStatus,
   PollType,
   PublicConfigDTO,
+  TelegramVerifyResultDTO,
 } from '../types';
 
 interface AdminPanelProps {
@@ -43,7 +60,61 @@ interface DraftOption {
   imageUrl: string;
 }
 
-type AdminTab = 'polls' | 'audit' | 'music';
+type AdminTab = 'polls' | 'audit' | 'users' | 'music';
+
+const POLL_TYPE_OPTIONS: Array<{ id: PollType; label: string; hint: string }> = [
+  { id: 'photo_gallery', label: 'Фото-галерея', hint: 'Сетка фото с номерами и лайтбоксом' },
+  { id: 'battle', label: 'Баттл 1 на 1', hint: 'Сравнение двух вариантов или фото' },
+  { id: 'standard', label: 'Обычный опрос', hint: 'Выбор одного варианта из списка' },
+  { id: 'multiple_choice', label: 'Множественный выбор', hint: 'Несколько вариантов с лимитом' },
+  { id: 'rating', label: 'Рейтинг (оценка)', hint: 'Звёзды 1–5 или шкала 1–10' },
+  { id: 'ranked', label: 'Выбор мест (Топ-3)', hint: '1, 2 и 3 место с баллами' },
+];
+
+const POLL_TYPE_LABELS: Record<PollType, string> = {
+  photo_gallery: 'Фото-галерея',
+  battle: 'Баттл 1 на 1',
+  standard: 'Обычный опрос',
+  multiple_choice: 'Множественный выбор',
+  rating: 'Рейтинг',
+  ranked: 'Топ-3 по местам',
+};
+
+const POLL_STATUS_BADGE: Record<PollStatus, { label: string; cls: string }> = {
+  active: { label: 'Активен', cls: 'text-emerald-300' },
+  paused: { label: 'На паузе', cls: 'text-amber-300' },
+  ended: { label: 'Завершён', cls: 'text-slate-400' },
+};
+
+function ThumbPreview({ src, alt, className }: { src: string; alt: string; className: string }) {
+  const [useOriginal, setUseOriginal] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const thumb = thumbUrl(src);
+
+  useEffect(() => {
+    setUseOriginal(false);
+    setFailed(false);
+  }, [src]);
+
+  if (!src || failed) return null;
+
+  return (
+    <img
+      src={useOriginal || !thumb ? src : thumb}
+      onError={() => (useOriginal || !thumb || thumb === src ? setFailed(true) : setUseOriginal(true))}
+      alt={alt}
+      loading="lazy"
+      decoding="async"
+      className={className}
+    />
+  );
+}
+
+function formatVoteValueLabel(pollType: PollType, value: number): string {
+  if (pollType === 'rating') return `Оценка: ${value}`;
+  if (pollType === 'ranked') return `${value} место`;
+  return '';
+}
 
 export function AdminPanel({
   publicConfig,
@@ -66,10 +137,14 @@ export function AdminPanel({
   const [editingPollId, setEditingPollId] = useState<number | null>(null);
   const [showPollForm, setShowPollForm] = useState(false);
   const [pollTitle, setPollTitle] = useState('');
+  const [pollSlug, setPollSlug] = useState('');
   const [pollDesc, setPollDesc] = useState('');
   const [pollType, setPollType] = useState<PollType>('photo_gallery');
+  const [pollStatus, setPollStatus] = useState<PollStatus>('active');
+  const [pollPublicInFeed, setPollPublicInFeed] = useState(true);
   const [pollAllowChange, setPollAllowChange] = useState(true);
-  const [pollIsActive, setPollIsActive] = useState(true);
+  const [pollMaxChoices, setPollMaxChoices] = useState(3);
+  const [pollRatingScale, setPollRatingScale] = useState<5 | 10>(5);
   const [draftOptions, setDraftOptions] = useState<DraftOption[]>([
     { displayNumber: '1', label: '', subtitle: '', imageUrl: '' },
     { displayNumber: '2', label: '', subtitle: '', imageUrl: '' },
@@ -77,12 +152,24 @@ export function AdminPanel({
   const [savingPoll, setSavingPoll] = useState(false);
   const [uploadingBatch, setUploadingBatch] = useState(false);
   const [confirmDeletePollId, setConfirmDeletePollId] = useState<number | null>(null);
+  const [copiedPollSlug, setCopiedPollSlug] = useState<string | null>(null);
 
   // Audit state
   const [auditRows, setAuditRows] = useState<AdminVoteAuditRow[]>([]);
   const [auditPollFilter, setAuditPollFilter] = useState<string>('all');
   const [auditSearch, setAuditSearch] = useState('');
   const [confirmDeleteVoteId, setConfirmDeleteVoteId] = useState<number | null>(null);
+  const [expandedOptionIds, setExpandedOptionIds] = useState<Record<number, boolean>>({});
+
+  // Users / Identity Verification state
+  const [users, setUsers] = useState<AdminUserIdentityDTO[]>([]);
+  const [usersSearch, setUsersSearch] = useState('');
+  const [usersVoteFilter, setUsersVoteFilter] = useState<'all' | 'voted' | 'no_votes'>('all');
+  const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
+  const [verifyCache, setVerifyCache] = useState<Record<string, TelegramVerifyResultDTO>>({});
+  const [verifyingTgId, setVerifyingTgId] = useState<string | null>(null);
+  const [confirmBulkAnnulUserId, setConfirmBulkAnnulUserId] = useState<string | null>(null);
+  const [copiedTextKey, setCopiedTextKey] = useState<string | null>(null);
 
   // Music state
   const [music, setMusic] = useState<MusicSettingsDTO>(publicConfig.music);
@@ -99,6 +186,16 @@ export function AdminPanel({
     }, 4500);
   };
 
+  const copyText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedTextKey(key);
+      window.setTimeout(() => setCopiedTextKey((p) => (p === key ? null : p)), 1800);
+    } catch {
+      // ignore clipboard restriction
+    }
+  };
+
   const loadStatus = useCallback(async () => {
     setLoadingStatus(true);
     try {
@@ -113,13 +210,15 @@ export function AdminPanel({
 
   const loadAdminData = useCallback(async () => {
     try {
-      const [pollsRes, auditRes, musicRes] = await Promise.all([
+      const [pollsRes, auditRes, usersRes, musicRes] = await Promise.all([
         apiFetch<{ polls: PollDTO[] }>('/api/admin/polls'),
         apiFetch<{ rows: AdminVoteAuditRow[] }>('/api/admin/audit'),
+        apiFetch<{ users: AdminUserIdentityDTO[] }>('/api/admin/users'),
         apiFetch<{ music: MusicSettingsDTO }>('/api/admin/music'),
       ]);
       setPolls(pollsRes.polls);
       setAuditRows(auditRes.rows);
+      setUsers(usersRes.users);
       setMusic(musicRes.music);
     } catch (err: unknown) {
       showToast('err', err instanceof Error ? err.message : 'Ошибка загрузки данных админки');
@@ -183,10 +282,14 @@ export function AdminPanel({
   const openCreatePollForm = () => {
     setEditingPollId(null);
     setPollTitle('');
+    setPollSlug('');
     setPollDesc('');
     setPollType('photo_gallery');
+    setPollStatus('active');
+    setPollPublicInFeed(true);
     setPollAllowChange(true);
-    setPollIsActive(true);
+    setPollMaxChoices(3);
+    setPollRatingScale(5);
     setDraftOptions([
       { displayNumber: '1', label: '', subtitle: '', imageUrl: '' },
       { displayNumber: '2', label: '', subtitle: '', imageUrl: '' },
@@ -197,10 +300,14 @@ export function AdminPanel({
   const openEditPollForm = (poll: PollDTO) => {
     setEditingPollId(poll.id);
     setPollTitle(poll.title);
+    setPollSlug(poll.slug);
     setPollDesc(poll.description || '');
     setPollType(poll.type);
+    setPollStatus(poll.status);
+    setPollPublicInFeed(poll.isPublicInFeed);
     setPollAllowChange(poll.allowVoteChange);
-    setPollIsActive(poll.isActive);
+    setPollMaxChoices(poll.maxChoices);
+    setPollRatingScale(poll.ratingScale);
     setDraftOptions(
       poll.options.map((o) => ({
         id: o.id,
@@ -211,6 +318,22 @@ export function AdminPanel({
       }))
     );
     setShowPollForm(true);
+  };
+
+  const handleSelectPollType = (nextType: PollType) => {
+    setPollType(nextType);
+    if (nextType === 'battle') {
+      setDraftOptions((prev) => {
+        const two = prev.slice(0, 2);
+        while (two.length < 2) {
+          two.push({ displayNumber: two.length === 0 ? 'A' : 'B', label: '', subtitle: '', imageUrl: '' });
+        }
+        return two.map((o, idx) => ({
+          ...o,
+          displayNumber: o.displayNumber === '1' || o.displayNumber === '2' ? (idx === 0 ? 'A' : 'B') : o.displayNumber,
+        }));
+      });
+    }
   };
 
   const handleBatchPhotoUpload = async (files: FileList | null) => {
@@ -261,16 +384,20 @@ export function AdminPanel({
     try {
       const payload = {
         title: pollTitle,
+        slug: pollSlug.trim() || undefined,
         description: pollDesc,
         type: pollType,
+        status: pollStatus,
+        isPublicInFeed: pollPublicInFeed,
         allowVoteChange: pollAllowChange,
-        isActive: pollIsActive,
+        maxChoices: pollMaxChoices,
+        ratingScale: pollRatingScale,
         options: draftOptions.map((o, idx) => ({
           id: o.id,
-          displayNumber: o.displayNumber.trim() || String(idx + 1),
+          displayNumber: o.displayNumber.trim() || (pollType === 'battle' ? (idx === 0 ? 'A' : 'B') : String(idx + 1)),
           label: o.label.trim(),
           subtitle: o.subtitle.trim() || null,
-          imageUrl: pollType === 'photo_gallery' ? o.imageUrl.trim() || null : null,
+          imageUrl: o.imageUrl.trim() || null,
         })),
       };
 
@@ -285,7 +412,7 @@ export function AdminPanel({
           method: 'POST',
           body: JSON.stringify(payload),
         });
-        showToast('ok', 'Опрос создан и добавлен в ленту');
+        showToast('ok', 'Голосование создано и опубликовано');
       }
       setShowPollForm(false);
       await loadAdminData();
@@ -296,16 +423,33 @@ export function AdminPanel({
     }
   };
 
-  const handleTogglePollActive = async (poll: PollDTO) => {
+  const handleSetPollStatus = async (poll: PollDTO, nextStatus: PollStatus) => {
     try {
       await apiFetch(`/api/admin/polls/${poll.id}`, {
         method: 'PATCH',
-        body: JSON.stringify({ isActive: !poll.isActive }),
+        body: JSON.stringify({ status: nextStatus }),
       });
       await loadAdminData();
-      showToast('ok', poll.isActive ? 'Опрос закрыт' : 'Опрос открыт');
+      const msg =
+        nextStatus === 'active'
+          ? 'Голосование активно'
+          : nextStatus === 'paused'
+            ? 'Голосование поставлено на паузу'
+            : 'Голосование завершено, итоги открыты';
+      showToast('ok', msg);
     } catch (err: unknown) {
       showToast('err', err instanceof Error ? err.message : 'Ошибка обновления статуса');
+    }
+  };
+
+  const handleCopyPollLink = async (slug: string) => {
+    const url = `${window.location.origin}/p/${slug}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedPollSlug(slug);
+      window.setTimeout(() => setCopiedPollSlug((p) => (p === slug ? null : p)), 2000);
+    } catch {
+      showToast('err', 'Не удалось скопировать ссылку');
     }
   };
 
@@ -328,6 +472,45 @@ export function AdminPanel({
       showToast('ok', 'Голос аннулирован');
     } catch (err: unknown) {
       showToast('err', err instanceof Error ? err.message : 'Не удалось удалить голос');
+    }
+  };
+
+  const handleAnnulAllUserVotes = async (telegramId: string) => {
+    try {
+      const res = await apiFetch<{ ok: boolean; deletedCount: number }>(
+        `/api/admin/users/${encodeURIComponent(telegramId)}/votes`,
+        { method: 'DELETE' }
+      );
+      setConfirmBulkAnnulUserId(null);
+      await loadAdminData();
+      showToast('ok', `Аннулировано голосов: ${res.deletedCount}`);
+    } catch (err: unknown) {
+      showToast('err', err instanceof Error ? err.message : 'Не удалось аннулировать голоса');
+    }
+  };
+
+  const handleVerifyTelegramUser = async (telegramId: string) => {
+    setVerifyingTgId(telegramId);
+    try {
+      const res = await apiFetch<{ verification: TelegramVerifyResultDTO }>(
+        `/api/admin/users/${encodeURIComponent(telegramId)}/verify-tg`,
+        { method: 'POST' }
+      );
+      setVerifyCache((prev) => ({ ...prev, [telegramId]: res.verification }));
+      if (res.verification.reachable) {
+        if (res.verification.changedFields.length > 0) {
+          await loadAdminData();
+          showToast('ok', 'Профиль Telegram обновлён актуальными данными');
+        } else {
+          showToast('ok', 'Личность подтверждена через Telegram API');
+        }
+      } else {
+        showToast('err', res.verification.errorMessage || 'Бот не смог получить данные профиля');
+      }
+    } catch (err: unknown) {
+      showToast('err', err instanceof Error ? err.message : 'Ошибка проверки Telegram');
+    } finally {
+      setVerifyingTgId(null);
     }
   };
 
@@ -451,13 +634,51 @@ export function AdminPanel({
         r.firstName.toLowerCase().includes(q) ||
         (r.lastName || '').toLowerCase().includes(q) ||
         r.optionLabel.toLowerCase().includes(q) ||
-        r.pollTitle.toLowerCase().includes(q)
+        r.pollTitle.toLowerCase().includes(q) ||
+        r.pollSlug.toLowerCase().includes(q)
       );
     });
   }, [auditRows, auditPollFilter, auditSearch]);
 
   const selectedPollForSummary =
     auditPollFilter !== 'all' ? polls.find((p) => String(p.id) === auditPollFilter) || null : null;
+
+  const votersByOption = useMemo(() => {
+    if (!selectedPollForSummary) return new Map<number, AdminVoteAuditRow[]>();
+    const map = new Map<number, AdminVoteAuditRow[]>();
+    for (const row of auditRows) {
+      if (row.pollId !== selectedPollForSummary.id) continue;
+      const list = map.get(row.optionId) || [];
+      list.push(row);
+      map.set(row.optionId, list);
+    }
+    return map;
+  }, [auditRows, selectedPollForSummary]);
+
+  const filteredUsers = useMemo(() => {
+    const q = usersSearch.trim().toLowerCase();
+    return users.filter((u) => {
+      if (usersVoteFilter === 'voted' && u.votesCount === 0) return false;
+      if (usersVoteFilter === 'no_votes' && u.votesCount > 0) return false;
+      if (!q) return true;
+      return (
+        u.telegramId.toLowerCase().includes(q) ||
+        (u.username || '').toLowerCase().includes(q) ||
+        u.firstName.toLowerCase().includes(q) ||
+        (u.lastName || '').toLowerCase().includes(q) ||
+        u.votes.some(
+          (v) =>
+            v.pollTitle.toLowerCase().includes(q) ||
+            v.optionLabel.toLowerCase().includes(q)
+        )
+      );
+    });
+  }, [users, usersSearch, usersVoteFilter]);
+
+  const inspectedUser = useMemo(
+    () => (selectedUserId ? users.find((u) => u.telegramId === selectedUserId) || null : null),
+    [users, selectedUserId]
+  );
 
   if (loadingStatus) {
     return (
@@ -555,9 +776,7 @@ export function AdminPanel({
                 </div>
               )}
 
-              {authError && (
-                <p className="text-sm text-rose-300">{authError}</p>
-              )}
+              {authError && <p className="text-sm text-rose-300">{authError}</p>}
 
               <button
                 type="submit"
@@ -581,7 +800,7 @@ export function AdminPanel({
               Вход в панель управления
             </h1>
             <p className="mt-2 text-sm text-slate-400">
-              Введите пароль администратора для доступа к загрузке опросов, сверке голосов и настройке музыки.
+              Введите пароль администратора для доступа к загрузке опросов, сверке голосов, проверке участников и музыке.
             </p>
 
             <div className="mt-6 space-y-4">
@@ -614,13 +833,13 @@ export function AdminPanel({
   }
 
   return (
-    <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6 pb-24">
+    <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6 pb-28">
       {/* Admin Top Header */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] pb-6">
         <div>
           <p className="text-xs font-medium text-sky-400">Скрытая панель управления</p>
           <h1 className="font-display mt-1 text-2xl font-semibold tracking-tight text-slate-50">
-            Опросы, сверка и музыка
+            Опросы, сверка, участники и музыка
           </h1>
         </div>
 
@@ -688,7 +907,7 @@ export function AdminPanel({
               : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-200 border border-transparent'
           }`}
         >
-          Опросы и фото-галереи
+          Опросы ({polls.length})
         </button>
         <button
           type="button"
@@ -700,6 +919,18 @@ export function AdminPanel({
           }`}
         >
           Сверка голосов ({auditRows.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('users')}
+          className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+            activeTab === 'users'
+              ? 'bg-sky-400/15 text-sky-200 border border-sky-400/40'
+              : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-200 border border-transparent'
+          }`}
+        >
+          <Users className="h-4 w-4" />
+          <span>Участники / Юзы ({users.length})</span>
         </button>
         <button
           type="button"
@@ -719,7 +950,8 @@ export function AdminPanel({
         <div className="mt-6 space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <p className="text-sm text-slate-400">
-              Создавайте обычные опросы или фото-галереи с номерами и описаниями участников.
+              Создавайте опросы, фото-галереи, баттлы 1 на 1, рейтинги и топы. Каждый опрос имеет отдельную ссылку{' '}
+              <code className="font-mono text-slate-300">/p/название</code>.
             </p>
             {!showPollForm && (
               <button
@@ -736,7 +968,7 @@ export function AdminPanel({
           {showPollForm && (
             <form
               onSubmit={(e) => void handleSavePoll(e)}
-              className="rounded-2xl border border-white/10 bg-[#111520] p-6 space-y-6"
+              className="rounded-2xl border border-white/10 bg-[#111520] p-5 sm:p-6 space-y-6"
             >
               <div className="flex items-center justify-between">
                 <h2 className="font-display text-lg font-semibold text-slate-100">
@@ -753,38 +985,30 @@ export function AdminPanel({
 
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="sm:col-span-2">
-                  <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                  <label className="mb-2 block text-xs font-medium text-slate-300">
                     Формат голосования
                   </label>
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      disabled={Boolean(editingPollId)}
-                      onClick={() => setPollType('photo_gallery')}
-                      className={`rounded-xl border px-4 py-2 text-sm font-medium transition-colors ${
-                        pollType === 'photo_gallery'
-                          ? 'border-sky-400/50 bg-sky-400/15 text-sky-200'
-                          : 'border-white/10 bg-[#0A0D14] text-slate-400 hover:text-slate-200'
-                      } disabled:opacity-60`}
-                    >
-                      Фото-галерея
-                    </button>
-                    <button
-                      type="button"
-                      disabled={Boolean(editingPollId)}
-                      onClick={() => setPollType('standard')}
-                      className={`rounded-xl border px-4 py-2 text-sm font-medium transition-colors ${
-                        pollType === 'standard'
-                          ? 'border-sky-400/50 bg-sky-400/15 text-sky-200'
-                          : 'border-white/10 bg-[#0A0D14] text-slate-400 hover:text-slate-200'
-                      } disabled:opacity-60`}
-                    >
-                      Обычный опрос
-                    </button>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    {POLL_TYPE_OPTIONS.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        disabled={Boolean(editingPollId)}
+                        onClick={() => handleSelectPollType(item.id)}
+                        className={`rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
+                          pollType === item.id
+                            ? 'border-sky-400/50 bg-sky-400/15 text-sky-100'
+                            : 'border-white/10 bg-[#0A0D14] text-slate-300 hover:border-white/20'
+                        } disabled:opacity-60`}
+                      >
+                        <div className="text-sm font-medium">{item.label}</div>
+                        <div className="mt-0.5 text-[11px] text-slate-400">{item.hint}</div>
+                      </button>
+                    ))}
                   </div>
                 </div>
 
-                <div className="sm:col-span-2">
+                <div>
                   <label className="mb-1.5 block text-xs font-medium text-slate-300">Заголовок</label>
                   <input
                     type="text"
@@ -793,6 +1017,19 @@ export function AdminPanel({
                     onChange={(e) => setPollTitle(e.target.value)}
                     placeholder="Например: Лучший визуал профиля · Сезон 05"
                     className="w-full rounded-xl border border-white/10 bg-[#0A0D14] px-3.5 py-2.5 text-sm text-slate-100 focus:border-sky-400 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                    Ссылка /p/название (авто если пусто)
+                  </label>
+                  <input
+                    type="text"
+                    value={pollSlug}
+                    onChange={(e) => setPollSlug(e.target.value)}
+                    placeholder="naprimer-season-05"
+                    className="font-mono-tabular w-full rounded-xl border border-white/10 bg-[#0A0D14] px-3.5 py-2.5 text-sm text-slate-100 focus:border-sky-400 focus:outline-none"
                   />
                 </div>
 
@@ -809,35 +1046,83 @@ export function AdminPanel({
                   />
                 </div>
 
-                <label className="flex items-center gap-2.5 text-sm text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={pollAllowChange}
-                    onChange={(e) => setPollAllowChange(e.target.checked)}
-                    className="h-4 w-4 rounded accent-sky-400"
-                  />
-                  <span>Разрешить пользователям менять свой выбор</span>
-                </label>
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-slate-300">Статус</label>
+                  <select
+                    value={pollStatus}
+                    onChange={(e) => setPollStatus(e.target.value as PollStatus)}
+                    className="w-full rounded-xl border border-white/10 bg-[#0A0D14] px-3.5 py-2.5 text-sm text-slate-100 focus:border-sky-400 focus:outline-none"
+                  >
+                    <option value="active">Активен — приём голосов открыт</option>
+                    <option value="paused">На паузе — приём временно закрыт</option>
+                    <option value="ended">Завершён — итоги открыты всем</option>
+                  </select>
+                </div>
 
-                <label className="flex items-center gap-2.5 text-sm text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={pollIsActive}
-                    onChange={(e) => setPollIsActive(e.target.checked)}
-                    className="h-4 w-4 rounded accent-sky-400"
-                  />
-                  <span>Опрос активен (открыт для голосования)</span>
-                </label>
+                {pollType === 'multiple_choice' && (
+                  <div>
+                    <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                      Максимум вариантов для выбора
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={Math.max(1, draftOptions.length)}
+                      value={pollMaxChoices}
+                      onChange={(e) => setPollMaxChoices(Math.max(1, Number(e.target.value) || 1))}
+                      className="font-mono-tabular w-full rounded-xl border border-white/10 bg-[#0A0D14] px-3.5 py-2.5 text-sm text-slate-100 focus:border-sky-400 focus:outline-none"
+                    />
+                  </div>
+                )}
+
+                {pollType === 'rating' && (
+                  <div>
+                    <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                      Шкала оценки
+                    </label>
+                    <select
+                      value={pollRatingScale}
+                      onChange={(e) => setPollRatingScale(Number(e.target.value) === 10 ? 10 : 5)}
+                      className="w-full rounded-xl border border-white/10 bg-[#0A0D14] px-3.5 py-2.5 text-sm text-slate-100 focus:border-sky-400 focus:outline-none"
+                    >
+                      <option value={5}>5 звёзд (от 1 до 5)</option>
+                      <option value={10}>10-балльная шкала (от 1 до 10)</option>
+                    </select>
+                  </div>
+                )}
+
+                <div className="sm:col-span-2 flex flex-wrap gap-6 pt-1">
+                  <label className="flex items-center gap-2.5 text-sm text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={pollPublicInFeed}
+                      onChange={(e) => setPollPublicInFeed(e.target.checked)}
+                      className="h-4 w-4 rounded accent-sky-400"
+                    />
+                    <span>Показывать в общей ленте (иначе доступно только по ссылке)</span>
+                  </label>
+
+                  <label className="flex items-center gap-2.5 text-sm text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={pollAllowChange}
+                      onChange={(e) => setPollAllowChange(e.target.checked)}
+                      className="h-4 w-4 rounded accent-sky-400"
+                    />
+                    <span>Разрешить пользователям менять выбор</span>
+                  </label>
+                </div>
               </div>
 
               <div className="border-t border-white/[0.08] pt-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <h3 className="text-sm font-semibold text-slate-200">
-                    Варианты ({draftOptions.length})
+                    Варианты ({draftOptions.length}
+                    {pollType === 'battle' ? ' / 2 для баттла' : ''})
                   </h3>
 
                   <div className="flex flex-wrap items-center gap-2">
-                    {pollType === 'photo_gallery' && (
+                    {pollType !== 'battle' && (
                       <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-sky-400/30 bg-sky-400/10 px-3.5 py-2 text-xs font-medium text-sky-200 transition-colors hover:bg-sky-400/20">
                         <ImagePlus className="h-4 w-4" />
                         <span>{uploadingBatch ? 'Загрузка...' : 'Загрузить фото пачкой'}</span>
@@ -854,24 +1139,26 @@ export function AdminPanel({
                       </label>
                     )}
 
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setDraftOptions((prev) => [
-                          ...prev,
-                          {
-                            displayNumber: String(prev.length + 1),
-                            label: '',
-                            subtitle: '',
-                            imageUrl: '',
-                          },
-                        ])
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/[0.08]"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      <span>Добавить вариант</span>
-                    </button>
+                    {pollType !== 'battle' && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraftOptions((prev) => [
+                            ...prev,
+                            {
+                              displayNumber: String(prev.length + 1),
+                              label: '',
+                              subtitle: '',
+                              imageUrl: '',
+                            },
+                          ])
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/[0.08]"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>Добавить вариант</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -897,7 +1184,7 @@ export function AdminPanel({
                         />
                       </div>
 
-                      <div className={pollType === 'photo_gallery' ? 'sm:col-span-4' : 'sm:col-span-5'}>
+                      <div className="sm:col-span-4">
                         <label className="mb-1 block text-[11px] text-slate-400">
                           Описание / Название
                         </label>
@@ -917,7 +1204,7 @@ export function AdminPanel({
                         />
                       </div>
 
-                      <div className={pollType === 'photo_gallery' ? 'sm:col-span-3' : 'sm:col-span-4'}>
+                      <div className="sm:col-span-3">
                         <label className="mb-1 block text-[11px] text-slate-400">
                           Доп. подпись
                         </label>
@@ -936,42 +1223,33 @@ export function AdminPanel({
                         />
                       </div>
 
-                      {pollType === 'photo_gallery' && (
-                        <div className="sm:col-span-2 flex items-end gap-2">
-                          {opt.imageUrl && (
-                            <img
-                              src={thumbUrl(opt.imageUrl) || opt.imageUrl}
-                              onError={(e) => {
-                                if (e.currentTarget.src !== new URL(opt.imageUrl, window.location.href).href) {
-                                  e.currentTarget.src = opt.imageUrl;
-                                }
-                              }}
-                              alt=""
-                              loading="lazy"
-                              decoding="async"
-                              className="h-10 w-12 shrink-0 rounded-lg border border-white/10 object-cover"
-                            />
-                          )}
-                          <label className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-[#111520] px-2.5 py-2 text-xs text-slate-300 hover:border-sky-400/40">
-                            <Upload className="h-3.5 w-3.5 shrink-0" />
-                            <span className="truncate">{opt.imageUrl ? 'Заменить' : 'Фото'}</span>
-                            <input
-                              type="file"
-                              accept="image/*"
-                              className="hidden"
-                              onChange={(e) => {
-                                void handleSingleImageUpload(idx, e.target.files?.[0] || null);
-                                e.target.value = '';
-                              }}
-                            />
-                          </label>
-                        </div>
-                      )}
+                      <div className="sm:col-span-2 flex items-end gap-2">
+                        {opt.imageUrl && (
+                          <ThumbPreview
+                            src={opt.imageUrl}
+                            alt=""
+                            className="h-10 w-12 shrink-0 rounded-lg border border-white/10 object-cover"
+                          />
+                        )}
+                        <label className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-[#111520] px-2.5 py-2 text-xs text-slate-300 hover:border-sky-400/40">
+                          <Upload className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">{opt.imageUrl ? 'Заменить' : 'Фото'}</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={(e) => {
+                              void handleSingleImageUpload(idx, e.target.files?.[0] || null);
+                              e.target.value = '';
+                            }}
+                          />
+                        </label>
+                      </div>
 
                       <div className="sm:col-span-1 flex justify-end">
                         <button
                           type="button"
-                          disabled={draftOptions.length <= 2}
+                          disabled={draftOptions.length <= 2 || pollType === 'battle'}
                           onClick={() =>
                             setDraftOptions((prev) => prev.filter((_, i) => i !== idx))
                           }
@@ -1006,64 +1284,155 @@ export function AdminPanel({
           )}
 
           <div className="space-y-4">
-            {polls.map((poll) => (
-              <div
-                key={poll.id}
-                className="flex flex-col justify-between gap-4 rounded-2xl border border-white/[0.08] bg-[#111520] p-5 sm:flex-row sm:items-center"
-              >
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
-                    <span>{poll.type === 'photo_gallery' ? 'Фото-галерея' : 'Обычный опрос'}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className={poll.isActive ? 'text-emerald-300' : 'text-slate-500'}>
-                      {poll.isActive ? 'Активен' : 'Закрыт'}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono-tabular">
-                      {poll.options.length} вариантов · {poll.totalVotes} голосов
-                    </span>
-                  </div>
-                  <h3 className="font-display text-base font-semibold text-slate-100 truncate">
-                    {poll.title}
-                  </h3>
-                </div>
+            {polls.map((poll) => {
+              const badge = POLL_STATUS_BADGE[poll.status];
+              return (
+                <div
+                  key={poll.id}
+                  className="flex flex-col justify-between gap-4 rounded-2xl border border-white/[0.08] bg-[#111520] p-5 lg:flex-row lg:items-center"
+                >
+                  <div className="min-w-0 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                      <span className="text-sky-300 font-medium">{POLL_TYPE_LABELS[poll.type]}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className={`font-medium ${badge.cls}`}>{badge.label}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono-tabular">
+                        {poll.options.length} вар. · {poll.totalVoters} чел. ({poll.totalVotes} отм.)
+                      </span>
+                      {!poll.isPublicInFeed && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1 text-amber-300">
+                            <Lock className="h-3 w-3" />
+                            Скрыто из ленты
+                          </span>
+                        </>
+                      )}
+                    </div>
 
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => openEditPollForm(poll)}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/[0.06]"
-                  >
-                    <Edit3 className="h-3.5 w-3.5" />
-                    <span>Изменить</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleTogglePollActive(poll)}
-                    className="rounded-xl border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/[0.06]"
-                  >
-                    {poll.isActive ? 'Закрыть' : 'Открыть'}
-                  </button>
-                  {confirmDeletePollId === poll.id ? (
+                    <h3 className="font-display text-base font-semibold text-slate-100 truncate">
+                      {poll.title}
+                    </h3>
+
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="inline-flex items-center gap-1 font-mono-tabular text-slate-400">
+                        <Link2 className="h-3.5 w-3.5 text-slate-500" />
+                        /p/{poll.slug}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyPollLink(poll.slug)}
+                        className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.03] px-2 py-0.5 text-[11px] text-slate-300 hover:bg-white/[0.08]"
+                      >
+                        {copiedPollSlug === poll.slug ? (
+                          <>
+                            <Check className="h-3 w-3 text-emerald-400" />
+                            <span className="text-emerald-300">Скопировано</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3" />
+                            <span>Копировать ссылку</span>
+                          </>
+                        )}
+                      </button>
+                      <a
+                        href={`/p/${poll.slug}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] text-sky-400 hover:text-sky-300"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        <span>Открыть</span>
+                      </a>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={() => void handleDeletePoll(poll.id)}
-                      className="rounded-xl bg-rose-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-400"
+                      onClick={() => openEditPollForm(poll)}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/[0.06]"
                     >
-                      Подтвердить удаление
+                      <Edit3 className="h-3.5 w-3.5" />
+                      <span>Изменить</span>
                     </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeletePollId(poll.id)}
-                      className="rounded-xl border border-rose-500/20 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/10"
-                    >
-                      Удалить
-                    </button>
-                  )}
+
+                    {poll.status === 'active' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleSetPollStatus(poll, 'paused')}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/25 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-400/10"
+                        >
+                          <PauseCircle className="h-3.5 w-3.5" />
+                          <span>Пауза</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleSetPollStatus(poll, 'ended')}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/25 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-400/10"
+                        >
+                          <StopCircle className="h-3.5 w-3.5" />
+                          <span>Завершить</span>
+                        </button>
+                      </>
+                    )}
+
+                    {poll.status === 'paused' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleSetPollStatus(poll, 'active')}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/30 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-400/10"
+                        >
+                          <PlayCircle className="h-3.5 w-3.5" />
+                          <span>Возобновить</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleSetPollStatus(poll, 'ended')}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/25 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-400/10"
+                        >
+                          <StopCircle className="h-3.5 w-3.5" />
+                          <span>Завершить</span>
+                        </button>
+                      </>
+                    )}
+
+                    {poll.status === 'ended' && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSetPollStatus(poll, 'active')}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/30 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-400/10"
+                      >
+                        <PlayCircle className="h-3.5 w-3.5" />
+                        <span>Открыть снова</span>
+                      </button>
+                    )}
+
+                    {confirmDeletePollId === poll.id ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleDeletePoll(poll.id)}
+                        className="rounded-xl bg-rose-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-400"
+                      >
+                        Подтвердить удаление
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeletePollId(poll.id)}
+                        className="rounded-xl border border-rose-500/20 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/10"
+                      >
+                        Удалить
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -1116,26 +1485,93 @@ export function AdminPanel({
               <h3 className="text-sm font-semibold text-slate-200">
                 Сводка по опросу: {selectedPollForSummary.title}
               </h3>
-              <div className="mt-4 space-y-2.5">
-                {selectedPollForSummary.options.map((opt) => (
-                  <div key={opt.id} className="space-y-1">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-slate-200">
-                        <span className="font-mono-tabular text-sky-400 mr-2">#{opt.displayNumber}</span>
-                        {opt.label}
-                      </span>
-                      <span className="font-mono-tabular text-slate-300">
-                        {opt.voteCount ?? 0} ({opt.percentage ?? 0}%)
-                      </span>
+              <p className="mt-1 text-xs text-slate-400">
+                Нажмите на вариант, чтобы посмотреть список всех проголосовавших за него участников.
+              </p>
+
+              <div className="mt-4 space-y-3">
+                {selectedPollForSummary.options.map((opt) => {
+                  const voters = votersByOption.get(opt.id) || [];
+                  const expanded = Boolean(expandedOptionIds[opt.id]);
+
+                  return (
+                    <div key={opt.id} className="rounded-xl border border-white/[0.06] bg-[#0A0D14] p-3.5 space-y-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedOptionIds((prev) => ({ ...prev, [opt.id]: !prev[opt.id] }))
+                        }
+                        className="flex w-full items-center justify-between gap-3 text-left text-xs"
+                      >
+                        <span className="flex items-center gap-2 text-slate-200 min-w-0">
+                          <span className="font-mono-tabular text-sky-400">#{opt.displayNumber}</span>
+                          <span className="truncate font-medium">{opt.label}</span>
+                        </span>
+                        <span className="flex items-center gap-2 font-mono-tabular text-slate-300 shrink-0">
+                          {selectedPollForSummary.type === 'rating' ? (
+                            <span>
+                              {(opt.averageScore ?? 0).toFixed(1)}/{selectedPollForSummary.ratingScale} ({opt.voteCount ?? 0})
+                            </span>
+                          ) : selectedPollForSummary.type === 'ranked' ? (
+                            <span>
+                              {opt.points ?? 0} б. ({opt.percentage ?? 0}%)
+                            </span>
+                          ) : (
+                            <span>
+                              {opt.voteCount ?? 0} ({opt.percentage ?? 0}%)
+                            </span>
+                          )}
+                          {expanded ? (
+                            <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
+                          ) : (
+                            <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                          )}
+                        </span>
+                      </button>
+
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]">
+                        <div
+                          className="h-full bg-sky-400/70 transition-[width] duration-300"
+                          style={{ width: `${opt.percentage ?? 0}%` }}
+                        />
+                      </div>
+
+                      {expanded && (
+                        <div className="border-t border-white/[0.06] pt-2.5">
+                          {voters.length === 0 ? (
+                            <p className="text-xs text-slate-500">За этот вариант пока не голосовали</p>
+                          ) : (
+                            <div className="flex flex-wrap gap-2">
+                              {voters.map((v) => {
+                                const valBadge = formatVoteValueLabel(v.pollType, v.voteValue);
+                                return (
+                                  <button
+                                    key={v.voteId}
+                                    type="button"
+                                    onClick={() => setSelectedUserId(v.telegramId)}
+                                    className="inline-flex items-center gap-2 rounded-lg border border-white/10 bg-[#111520] px-2.5 py-1.5 text-xs text-slate-200 hover:border-sky-400/40"
+                                  >
+                                    <span className="font-medium">
+                                      {v.username ? `@${v.username}` : v.firstName}
+                                    </span>
+                                    <span className="font-mono-tabular text-[11px] text-slate-400">
+                                      ID {v.telegramId}
+                                    </span>
+                                    {valBadge && (
+                                      <span className="font-mono-tabular text-[11px] text-sky-300">
+                                        · {valBadge}
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]">
-                      <div
-                        className="h-full bg-sky-400/70 transition-[width] duration-300"
-                        style={{ width: `${opt.percentage ?? 0}%` }}
-                      />
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1146,7 +1582,7 @@ export function AdminPanel({
                 <tr>
                   <th className="px-4 py-3 font-medium">Время</th>
                   <th className="px-4 py-3 font-medium">Telegram ID</th>
-                  <th className="px-4 py-3 font-medium">Пользователь</th>
+                  <th className="px-4 py-3 font-medium">Пользователь / Юз</th>
                   <th className="px-4 py-3 font-medium">Опрос</th>
                   <th className="px-4 py-3 font-medium">Выбор</th>
                   <th className="px-4 py-3 font-medium text-right">Действие</th>
@@ -1160,55 +1596,80 @@ export function AdminPanel({
                     </td>
                   </tr>
                 ) : (
-                  filteredAuditRows.map((row) => (
-                    <tr key={row.voteId} className="hover:bg-white/[0.02]">
-                      <td className="font-mono-tabular whitespace-nowrap px-4 py-3 text-xs text-slate-400">
-                        {new Date(row.updatedAt).toLocaleString('ru-RU', {
-                          day: '2-digit',
-                          month: '2-digit',
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
-                      </td>
-                      <td className="font-mono-tabular whitespace-nowrap px-4 py-3 text-xs text-slate-200">
-                        {row.telegramId}
-                      </td>
-                      <td className="px-4 py-3 text-xs text-slate-200">
-                        <div className="font-medium">
-                          {[row.firstName, row.lastName].filter(Boolean).join(' ')}
-                        </div>
-                        {row.username && <div className="text-slate-400">@{row.username}</div>}
-                      </td>
-                      <td className="max-w-[200px] truncate px-4 py-3 text-xs text-slate-300">
-                        {row.pollTitle}
-                      </td>
-                      <td className="px-4 py-3 text-xs text-slate-200">
-                        <span className="font-mono-tabular text-sky-400 mr-1.5">
-                          #{row.displayNumber}
-                        </span>
-                        <span>{row.optionLabel}</span>
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-3 text-right">
-                        {confirmDeleteVoteId === row.voteId ? (
+                  filteredAuditRows.map((row) => {
+                    const valueTag = formatVoteValueLabel(row.pollType, row.voteValue);
+                    return (
+                      <tr key={row.voteId} className="hover:bg-white/[0.02]">
+                        <td className="font-mono-tabular whitespace-nowrap px-4 py-3 text-xs text-slate-400">
+                          {new Date(row.updatedAt).toLocaleString('ru-RU', {
+                            day: '2-digit',
+                            month: '2-digit',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </td>
+                        <td className="font-mono-tabular whitespace-nowrap px-4 py-3 text-xs text-slate-200">
                           <button
                             type="button"
-                            onClick={() => void handleAnnulVote(row.voteId)}
-                            className="rounded-lg bg-rose-500 px-2.5 py-1 text-xs font-medium text-white"
+                            onClick={() => setSelectedUserId(row.telegramId)}
+                            className="text-sky-300 hover:underline"
+                            title="Открыть карточку проверки личности"
                           >
-                            Подтвердить
+                            {row.telegramId}
                           </button>
-                        ) : (
+                        </td>
+                        <td className="px-4 py-3 text-xs text-slate-200">
                           <button
                             type="button"
-                            onClick={() => setConfirmDeleteVoteId(row.voteId)}
-                            className="rounded-lg border border-rose-500/20 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/10"
+                            onClick={() => setSelectedUserId(row.telegramId)}
+                            className="text-left hover:text-sky-300"
                           >
-                            Аннулировать
+                            <div className="font-medium">
+                              {[row.firstName, row.lastName].filter(Boolean).join(' ')}
+                            </div>
+                            {row.username ? (
+                              <div className="text-sky-400">@{row.username}</div>
+                            ) : (
+                              <div className="text-slate-500">без @username</div>
+                            )}
                           </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))
+                        </td>
+                        <td className="max-w-[200px] truncate px-4 py-3 text-xs text-slate-300">
+                          {row.pollTitle}
+                        </td>
+                        <td className="px-4 py-3 text-xs text-slate-200">
+                          <span className="font-mono-tabular text-sky-400 mr-1.5">
+                            #{row.displayNumber}
+                          </span>
+                          <span>{row.optionLabel}</span>
+                          {valueTag && (
+                            <span className="ml-2 font-mono-tabular text-[11px] text-amber-300">
+                              ({valueTag})
+                            </span>
+                          )}
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-3 text-right">
+                          {confirmDeleteVoteId === row.voteId ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleAnnulVote(row.voteId)}
+                              className="rounded-lg bg-rose-500 px-2.5 py-1 text-xs font-medium text-white"
+                            >
+                              Подтвердить
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteVoteId(row.voteId)}
+                              className="rounded-lg border border-rose-500/20 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/10"
+                            >
+                              Аннулировать
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -1216,7 +1677,148 @@ export function AdminPanel({
         </div>
       )}
 
-      {/* TAB 3: BACKGROUND MUSIC */}
+      {/* TAB 3: PARTICIPANTS / IDENTITY VERIFICATION */}
+      {activeTab === 'users' && (
+        <div className="mt-6 space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3 flex-1">
+              <div className="relative flex-1 min-w-[240px] max-w-md">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                <input
+                  type="text"
+                  value={usersSearch}
+                  onChange={(e) => setUsersSearch(e.target.value)}
+                  placeholder="Поиск по @юзу, Telegram ID, имени или выбору..."
+                  className="w-full rounded-xl border border-white/10 bg-[#111520] py-2 pl-9 pr-3 text-sm text-slate-100 focus:border-sky-400 focus:outline-none"
+                />
+              </div>
+
+              <select
+                value={usersVoteFilter}
+                onChange={(e) => setUsersVoteFilter(e.target.value as 'all' | 'voted' | 'no_votes')}
+                aria-label="Фильтр участников"
+                className="rounded-xl border border-white/10 bg-[#111520] px-3.5 py-2 text-sm text-slate-200 focus:border-sky-400 focus:outline-none"
+              >
+                <option value="all">Все участники ({users.length})</option>
+                <option value="voted">Проголосовали</option>
+                <option value="no_votes">Без голосов</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            {filteredUsers.length === 0 ? (
+              <div className="md:col-span-2 rounded-2xl border border-white/[0.08] bg-[#111520] px-6 py-12 text-center text-sm text-slate-400">
+                Участников по выбранному фильтру не найдено
+              </div>
+            ) : (
+              filteredUsers.map((u) => {
+                const liveCheck = verifyCache[u.telegramId];
+                const fullName = [u.firstName, u.lastName].filter(Boolean).join(' ');
+
+                return (
+                  <div
+                    key={u.telegramId}
+                    className="flex flex-col justify-between gap-4 rounded-2xl border border-white/[0.08] bg-[#111520] p-5"
+                  >
+                    <div className="space-y-2.5">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <h3 className="font-display truncate text-base font-semibold text-slate-100">
+                              {fullName}
+                            </h3>
+                            {liveCheck?.reachable && (
+                              <span
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-300"
+                                title="Проверено через Telegram API"
+                              >
+                                <ShieldCheck className="h-3.5 w-3.5" />
+                                Проверен
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+                            {u.username ? (
+                              <a
+                                href={`https://t.me/${u.username}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 font-medium text-sky-400 hover:text-sky-300"
+                              >
+                                <span>@{u.username}</span>
+                                <ExternalLink className="h-3 w-3" />
+                              </a>
+                            ) : (
+                              <span className="text-slate-500">без @username</span>
+                            )}
+                            <span aria-hidden="true" className="text-slate-600">·</span>
+                            <button
+                              type="button"
+                              onClick={() => void copyText(`id-${u.telegramId}`, u.telegramId)}
+                              className="font-mono-tabular inline-flex items-center gap-1 text-slate-400 hover:text-slate-200"
+                            >
+                              <span>ID: {u.telegramId}</span>
+                              {copiedTextKey === `id-${u.telegramId}` ? (
+                                <Check className="h-3 w-3 text-emerald-400" />
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="font-mono-tabular text-right text-xs text-slate-400 shrink-0">
+                          <div>{u.pollsCount} опрос.</div>
+                          <div>{u.votesCount} отм.</div>
+                        </div>
+                      </div>
+
+                      {u.votes.length > 0 && (
+                        <div className="space-y-1.5 border-t border-white/[0.06] pt-2.5">
+                          {u.votes.slice(0, 3).map((v) => (
+                            <div key={v.voteId} className="flex items-center justify-between gap-2 text-xs">
+                              <span className="truncate text-slate-400">{v.pollTitle}</span>
+                              <span className="shrink-0 text-slate-200">
+                                <span className="font-mono-tabular text-sky-400 mr-1">
+                                  #{v.displayNumber}
+                                </span>
+                                {v.optionLabel}
+                              </span>
+                            </div>
+                          ))}
+                          {u.votes.length > 3 && (
+                            <p className="text-[11px] text-slate-500">
+                              + ещё {u.votes.length - 3} записей...
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-3">
+                      <span className="font-mono-tabular text-[11px] text-slate-500">
+                        Вход: {new Date(u.lastLoginAt).toLocaleString('ru-RU')}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedUserId(u.telegramId)}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/35 bg-sky-400/10 px-3 py-1.5 text-xs font-medium text-sky-200 transition-colors hover:bg-sky-400/20"
+                      >
+                        <UserCheck className="h-3.5 w-3.5" />
+                        <span>Проверить юз и голоса</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: BACKGROUND MUSIC */}
       {activeTab === 'music' && (
         <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-12">
           <div className="lg:col-span-5 space-y-6">
@@ -1417,6 +2019,233 @@ export function AdminPanel({
                     </div>
                   </div>
                 ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* IDENTITY VERIFICATION DRAWER / MODAL */}
+      {inspectedUser && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-black/75 backdrop-blur-sm"
+          onClick={() => {
+            setSelectedUserId(null);
+            setConfirmBulkAnnulUserId(null);
+          }}
+        >
+          <div
+            className="flex h-full w-full max-w-xl flex-col border-l border-white/10 bg-[#0D111A] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-white/[0.08] px-5 py-4">
+              <div>
+                <p className="text-xs font-medium text-sky-400">Проверка личности участника</p>
+                <h2 className="font-display text-lg font-semibold text-slate-50">
+                  {[inspectedUser.firstName, inspectedUser.lastName].filter(Boolean).join(' ')}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedUserId(null);
+                  setConfirmBulkAnnulUserId(null);
+                }}
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-white"
+                aria-label="Закрыть панель проверки"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-6">
+              {/* Telegram Identity Card */}
+              <div className="rounded-2xl border border-white/[0.08] bg-[#111520] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="text-slate-400">Telegram ID:</span>
+                      <button
+                        type="button"
+                        onClick={() => void copyText('drawer-id', inspectedUser.telegramId)}
+                        className="font-mono-tabular inline-flex items-center gap-1 font-semibold text-slate-100 hover:text-sky-300"
+                      >
+                        <span>{inspectedUser.telegramId}</span>
+                        {copiedTextKey === 'drawer-id' ? (
+                          <Check className="h-3 w-3 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3 w-3 text-slate-400" />
+                        )}
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="text-slate-400">Юз (@username):</span>
+                      {inspectedUser.username ? (
+                        <a
+                          href={`https://t.me/${inspectedUser.username}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-medium text-sky-400 hover:text-sky-300"
+                        >
+                          <span>@{inspectedUser.username}</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      ) : (
+                        <span className="text-slate-500">не указан</span>
+                      )}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={verifyingTgId === inspectedUser.telegramId}
+                    onClick={() => void handleVerifyTelegramUser(inspectedUser.telegramId)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 px-3.5 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-sky-400 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${
+                        verifyingTgId === inspectedUser.telegramId ? 'animate-spin' : ''
+                      }`}
+                    />
+                    <span>Обновить из Telegram</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 border-t border-white/[0.06] pt-3 text-xs text-slate-400">
+                  <div>
+                    Первый вход:{' '}
+                    <span className="font-mono-tabular text-slate-300">
+                      {new Date(inspectedUser.createdAt).toLocaleString('ru-RU')}
+                    </span>
+                  </div>
+                  <div>
+                    Последний визит:{' '}
+                    <span className="font-mono-tabular text-slate-300">
+                      {new Date(inspectedUser.lastLoginAt).toLocaleString('ru-RU')}
+                    </span>
+                  </div>
+                </div>
+
+                {verifyCache[inspectedUser.telegramId] && (
+                  <div
+                    className={`rounded-xl border p-3 text-xs space-y-1 ${
+                      verifyCache[inspectedUser.telegramId].reachable
+                        ? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-200'
+                        : 'border-amber-400/25 bg-amber-500/10 text-amber-200'
+                    }`}
+                  >
+                    {verifyCache[inspectedUser.telegramId].reachable ? (
+                      <>
+                        <div className="font-semibold">
+                          Аккаунт подтверждён через Telegram Bot API
+                        </div>
+                        <div>
+                          Имя:{' '}
+                          {[
+                            verifyCache[inspectedUser.telegramId].firstName,
+                            verifyCache[inspectedUser.telegramId].lastName,
+                          ]
+                            .filter(Boolean)
+                            .join(' ')}{' '}
+                          · Юз:{' '}
+                          {verifyCache[inspectedUser.telegramId].username
+                            ? `@${verifyCache[inspectedUser.telegramId].username}`
+                            : 'скрыт/нет'}
+                        </div>
+                        {verifyCache[inspectedUser.telegramId].bio && (
+                          <div className="text-emerald-100/80">
+                            Био: {verifyCache[inspectedUser.telegramId].bio}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div>{verifyCache[inspectedUser.telegramId].errorMessage}</div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* User Vote History */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <h3 className="text-sm font-semibold text-slate-100">
+                    Все голоса участника ({inspectedUser.votes.length})
+                  </h3>
+
+                  {inspectedUser.votes.length > 0 && (
+                    confirmBulkAnnulUserId === inspectedUser.telegramId ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleAnnulAllUserVotes(inspectedUser.telegramId)}
+                        className="rounded-lg bg-rose-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-400"
+                      >
+                        Точно аннулировать все?
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmBulkAnnulUserId(inspectedUser.telegramId)}
+                        className="rounded-lg border border-rose-500/25 px-3 py-1.5 text-xs text-rose-300 hover:bg-rose-500/10"
+                      >
+                        Аннулировать все голоса
+                      </button>
+                    )
+                  )}
+                </div>
+
+                {inspectedUser.votes.length === 0 ? (
+                  <div className="rounded-xl border border-white/[0.06] bg-[#111520] p-6 text-center text-xs text-slate-400">
+                    Этот пользователь ещё не голосовал ни в одном опросе
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {inspectedUser.votes.map((v) => {
+                      const valLabel = formatVoteValueLabel(v.pollType, v.voteValue);
+                      return (
+                        <div
+                          key={v.voteId}
+                          className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#111520] p-3.5"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            {v.optionImageUrl && (
+                              <ThumbPreview
+                                src={v.optionImageUrl}
+                                alt={v.optionLabel}
+                                className="h-11 w-14 shrink-0 rounded-lg border border-white/10 object-cover"
+                              />
+                            )}
+                            <div className="min-w-0">
+                              <div className="truncate text-xs text-slate-400">{v.pollTitle}</div>
+                              <div className="mt-0.5 text-sm font-medium text-slate-100">
+                                <span className="font-mono-tabular text-sky-400 mr-1.5">
+                                  #{v.displayNumber}
+                                </span>
+                                {v.optionLabel}
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                                <span className="font-mono-tabular">
+                                  {new Date(v.updatedAt).toLocaleString('ru-RU')}
+                                </span>
+                                {valLabel && (
+                                  <span className="font-mono-tabular text-amber-300">{valLabel}</span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => void handleAnnulVote(v.voteId)}
+                            className="shrink-0 rounded-lg border border-rose-500/20 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/10"
+                          >
+                            Снять
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           </div>
