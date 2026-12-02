@@ -32,6 +32,7 @@ interface PollCardProps {
   showDedicatedLink?: boolean;
   onOpenPage?: (slug: string) => void;
   onVote: (pollId: number, payload: VotePayload) => Promise<void>;
+  onUnvote?: (pollId: number) => Promise<void>;
 }
 
 const POLL_TYPE_LABELS: Record<PollType, string> = {
@@ -108,6 +109,7 @@ export function PollCard({
   showDedicatedLink = true,
   onOpenPage,
   onVote,
+  onUnvote,
 }: PollCardProps) {
   const [copiedLink, setCopiedLink] = useState(false);
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
@@ -214,6 +216,53 @@ export function PollCard({
 
   const maxRankCount = Math.min(3, poll.options.length);
 
+  const hasDraftChanges = useMemo(() => {
+    if (!poll.hasVoted) return true;
+    if (poll.type === 'multiple_choice') {
+      const saved = poll.userSelections.map((s) => s.optionId).sort((a, b) => a - b);
+      const current = [...multiSelected].sort((a, b) => a - b);
+      return saved.length !== current.length || saved.some((val, i) => val !== current[i]);
+    }
+    if (poll.type === 'rating') {
+      const savedMap = new Map(poll.userSelections.map((s) => [s.optionId, s.value]));
+      const entries = Object.entries(ratingDraft).filter(([, score]) => score > 0);
+      if (entries.length !== savedMap.size) return true;
+      return entries.some(([id, score]) => savedMap.get(Number(id)) !== score);
+    }
+    if (poll.type === 'ranked') {
+      const savedMap = new Map(poll.userSelections.map((s) => [s.optionId, s.value]));
+      const entries = Object.entries(rankDraft).filter(([, rank]) => rank > 0);
+      if (entries.length !== savedMap.size) return true;
+      return entries.some(([id, rank]) => savedMap.get(Number(id)) !== rank);
+    }
+    return false;
+  }, [poll.hasVoted, poll.type, poll.userSelections, multiSelected, ratingDraft, rankDraft]);
+
+  const resetDraftToSaved = () => {
+    if (poll.type === 'multiple_choice') {
+      setMultiSelected(poll.userSelections.map((s) => s.optionId));
+    } else if (poll.type === 'rating') {
+      const map: Record<number, number> = {};
+      for (const s of poll.userSelections) map[s.optionId] = s.value;
+      setRatingDraft(map);
+    } else if (poll.type === 'ranked') {
+      const map: Record<number, number> = {};
+      for (const s of poll.userSelections) map[s.optionId] = s.value;
+      setRankDraft(map);
+    }
+  };
+
+  const handleSingleChoiceClick = (optionId: number) => {
+    if (!canVote) return;
+    if (poll.userVoteOptionId === optionId) {
+      if (onUnvote) {
+        void onUnvote(poll.id);
+      }
+      return;
+    }
+    void onVote(poll.id, { optionId });
+  };
+
   // Determine winning option(s) when ended
   const topMetric = useMemo(() => {
     if (!poll.resultsRevealed) return 0;
@@ -267,7 +316,19 @@ export function PollCard({
             )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {poll.hasVoted && canVote && onUnvote && (
+              <button
+                type="button"
+                onClick={() => void onUnvote(poll.id)}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-rose-400/25 bg-rose-500/[0.06] px-2.5 py-1 text-xs font-medium text-rose-200 transition-colors hover:bg-rose-500/15"
+                title="Снять свой голос"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>Снять голос</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => void handleCopyLink()}
@@ -392,7 +453,7 @@ export function PollCard({
                     whileTap={canVote ? { scale: 0.985 } : undefined}
                     type="button"
                     disabled={!canVote}
-                    onClick={() => void onVote(poll.id, { optionId: opt.id })}
+                    onClick={() => handleSingleChoiceClick(opt.id)}
                     className={`relative flex min-h-[48px] w-full items-center justify-between gap-3 overflow-hidden rounded-xl border px-3.5 py-2.5 text-sm font-medium transition-colors duration-150 sm:px-4 ${
                       isSelected
                         ? 'border-sky-400/60 bg-sky-400/10 text-sky-100'
@@ -507,7 +568,7 @@ export function PollCard({
                       whileTap={canVote ? { scale: 0.985 } : undefined}
                       type="button"
                       disabled={!canVote}
-                      onClick={() => void onVote(poll.id, { optionId: opt.id })}
+                      onClick={() => handleSingleChoiceClick(opt.id)}
                       className={`flex min-h-[48px] w-full items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-sm font-medium transition-colors ${
                         isSelected
                           ? 'border-sky-400/60 bg-sky-400/15 text-sky-100'
@@ -590,7 +651,7 @@ export function PollCard({
                   whileTap={canVote ? { scale: 0.99 } : undefined}
                   type="button"
                   disabled={!canVote}
-                  onClick={() => void onVote(poll.id, { optionId: opt.id })}
+                  onClick={() => handleSingleChoiceClick(opt.id)}
                   className={`relative flex min-h-[54px] w-full items-center justify-between gap-3 overflow-hidden rounded-xl border px-3.5 py-3 text-left transition-colors sm:gap-4 sm:px-4 ${
                     isSelected
                       ? 'border-sky-400/60 bg-sky-400/10 text-slate-50'
@@ -769,17 +830,71 @@ export function PollCard({
             })}
           </div>
 
+          {poll.hasVoted && !poll.allowVoteChange && poll.status === 'active' && (
+            <div className="flex items-center gap-2 text-xs text-slate-400 pt-1">
+              <Check className="h-3.5 w-3.5 text-sky-400" />
+              <span>Ваш голос зафиксирован (изменение отключено администратором)</span>
+            </div>
+          )}
+
           {canVote && (
-            <div className="flex justify-end pt-1">
-              <motion.button
-                whileTap={{ scale: 0.98 }}
-                type="button"
-                disabled={multiSelected.length === 0 || isSubmitting}
-                onClick={() => void onVote(poll.id, { optionIds: multiSelected })}
-                className="min-h-[44px] w-full rounded-xl bg-sky-500 px-5 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-sky-400 disabled:opacity-40 sm:w-auto"
-              >
-                {isSubmitting ? 'Сохраняем...' : `Подтвердить выбор (${multiSelected.length})`}
-              </motion.button>
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              {poll.hasVoted && !hasDraftChanges ? (
+                <div className="flex flex-wrap items-center justify-between gap-3 w-full rounded-xl border border-sky-400/20 bg-sky-400/[0.06] px-4 py-2.5 text-xs text-slate-200">
+                  <span className="flex items-center gap-2">
+                    <Check className="h-4 w-4 text-sky-300 shrink-0" />
+                    <span>Ваш голос учтён. Нажмите на варианты выше, чтобы изменить выбор.</span>
+                  </span>
+                  {onUnvote && (
+                    <button
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={() => void onUnvote(poll.id)}
+                      className="text-rose-300 hover:text-rose-200 font-medium whitespace-nowrap"
+                    >
+                      Снять голос
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-end gap-2 w-full">
+                  {poll.hasVoted && (
+                    <button
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={resetDraftToSaved}
+                      className="min-h-[44px] rounded-xl border border-white/10 px-4 py-2.5 text-xs font-medium text-slate-300 hover:bg-white/5"
+                    >
+                      Отмена
+                    </button>
+                  )}
+                  {multiSelected.length === 0 && poll.hasVoted && onUnvote ? (
+                    <motion.button
+                      whileTap={{ scale: 0.98 }}
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={() => void onUnvote(poll.id)}
+                      className="min-h-[44px] w-full rounded-xl bg-rose-500 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-rose-400 disabled:opacity-40 sm:w-auto"
+                    >
+                      {isSubmitting ? 'Снимаем...' : 'Снять голос'}
+                    </motion.button>
+                  ) : (
+                    <motion.button
+                      whileTap={{ scale: 0.98 }}
+                      type="button"
+                      disabled={multiSelected.length === 0 || isSubmitting}
+                      onClick={() => void onVote(poll.id, { optionIds: multiSelected })}
+                      className="min-h-[44px] w-full rounded-xl bg-sky-500 px-5 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-sky-400 disabled:opacity-40 sm:w-auto"
+                    >
+                      {isSubmitting
+                        ? 'Сохраняем...'
+                        : poll.hasVoted
+                          ? `Сохранить изменения (${multiSelected.length})`
+                          : `Подтвердить выбор (${multiSelected.length})`}
+                    </motion.button>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -917,24 +1032,66 @@ export function PollCard({
             })}
           </div>
 
+          {poll.hasVoted && !poll.allowVoteChange && poll.status === 'active' && (
+            <div className="flex items-center gap-2 text-xs text-slate-400 pt-1">
+              <Check className="h-3.5 w-3.5 text-sky-400" />
+              <span>Ваши оценки зафиксированы (изменение отключено администратором)</span>
+            </div>
+          )}
+
           {canVote && (
-            <div className="flex justify-end pt-1">
-              <motion.button
-                whileTap={{ scale: 0.98 }}
-                type="button"
-                disabled={Object.keys(ratingDraft).length === 0 || isSubmitting}
-                onClick={() =>
-                  void onVote(poll.id, {
-                    ratings: Object.entries(ratingDraft).map(([id, score]) => ({
-                      optionId: Number(id),
-                      score,
-                    })),
-                  })
-                }
-                className="min-h-[44px] w-full rounded-xl bg-sky-500 px-5 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-sky-400 disabled:opacity-40 sm:w-auto"
-              >
-                {isSubmitting ? 'Сохраняем...' : 'Отправить оценки'}
-              </motion.button>
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              {poll.hasVoted && !hasDraftChanges ? (
+                <div className="flex flex-wrap items-center justify-between gap-3 w-full rounded-xl border border-sky-400/20 bg-sky-400/[0.06] px-4 py-2.5 text-xs text-slate-200">
+                  <span className="flex items-center gap-2">
+                    <Check className="h-4 w-4 text-sky-300 shrink-0" />
+                    <span>Ваши оценки учтены. Измените оценки выше, чтобы переголосовать.</span>
+                  </span>
+                  {onUnvote && (
+                    <button
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={() => void onUnvote(poll.id)}
+                      className="text-rose-300 hover:text-rose-200 font-medium whitespace-nowrap"
+                    >
+                      Снять оценки
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-end gap-2 w-full">
+                  {poll.hasVoted && (
+                    <button
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={resetDraftToSaved}
+                      className="min-h-[44px] rounded-xl border border-white/10 px-4 py-2.5 text-xs font-medium text-slate-300 hover:bg-white/5"
+                    >
+                      Отмена
+                    </button>
+                  )}
+                  <motion.button
+                    whileTap={{ scale: 0.98 }}
+                    type="button"
+                    disabled={Object.keys(ratingDraft).length === 0 || isSubmitting}
+                    onClick={() =>
+                      void onVote(poll.id, {
+                        ratings: Object.entries(ratingDraft).map(([id, score]) => ({
+                          optionId: Number(id),
+                          score,
+                        })),
+                      })
+                    }
+                    className="min-h-[44px] w-full rounded-xl bg-sky-500 px-5 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-sky-400 disabled:opacity-40 sm:w-auto"
+                  >
+                    {isSubmitting
+                      ? 'Сохраняем...'
+                      : poll.hasVoted
+                        ? 'Сохранить оценки'
+                        : 'Отправить оценки'}
+                  </motion.button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1054,23 +1211,77 @@ export function PollCard({
             })}
           </div>
 
+          {poll.hasVoted && !poll.allowVoteChange && poll.status === 'active' && (
+            <div className="flex items-center gap-2 text-xs text-slate-400 pt-1">
+              <Check className="h-3.5 w-3.5 text-sky-400" />
+              <span>Ваш выбор мест зафиксирован (изменение отключено администратором)</span>
+            </div>
+          )}
+
           {canVote && (
-            <div className="flex justify-end pt-1">
-              <motion.button
-                whileTap={{ scale: 0.98 }}
-                type="button"
-                disabled={Object.keys(rankDraft).length === 0 || isSubmitting}
-                onClick={() =>
-                  void onVote(poll.id, {
-                    ranks: Object.entries(rankDraft)
-                      .map(([id, rank]) => ({ optionId: Number(id), rank }))
-                      .sort((a, b) => a.rank - b.rank),
-                  })
-                }
-                className="min-h-[44px] w-full rounded-xl bg-sky-500 px-5 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-sky-400 disabled:opacity-40 sm:w-auto"
-              >
-                {isSubmitting ? 'Сохраняем...' : 'Подтвердить места'}
-              </motion.button>
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              {poll.hasVoted && !hasDraftChanges ? (
+                <div className="flex flex-wrap items-center justify-between gap-3 w-full rounded-xl border border-sky-400/20 bg-sky-400/[0.06] px-4 py-2.5 text-xs text-slate-200">
+                  <span className="flex items-center gap-2">
+                    <Check className="h-4 w-4 text-sky-300 shrink-0" />
+                    <span>Ваш выбор мест учтён. Нажмите на кнопки мест выше, чтобы перераспределить.</span>
+                  </span>
+                  {onUnvote && (
+                    <button
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={() => void onUnvote(poll.id)}
+                      className="text-rose-300 hover:text-rose-200 font-medium whitespace-nowrap"
+                    >
+                      Снять голос
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-end gap-2 w-full">
+                  {poll.hasVoted && (
+                    <button
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={resetDraftToSaved}
+                      className="min-h-[44px] rounded-xl border border-white/10 px-4 py-2.5 text-xs font-medium text-slate-300 hover:bg-white/5"
+                    >
+                      Отмена
+                    </button>
+                  )}
+                  {Object.keys(rankDraft).length === 0 && poll.hasVoted && onUnvote ? (
+                    <motion.button
+                      whileTap={{ scale: 0.98 }}
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={() => void onUnvote(poll.id)}
+                      className="min-h-[44px] w-full rounded-xl bg-rose-500 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-rose-400 disabled:opacity-40 sm:w-auto"
+                    >
+                      {isSubmitting ? 'Снимаем...' : 'Снять голос'}
+                    </motion.button>
+                  ) : (
+                    <motion.button
+                      whileTap={{ scale: 0.98 }}
+                      type="button"
+                      disabled={Object.keys(rankDraft).length === 0 || isSubmitting}
+                      onClick={() =>
+                        void onVote(poll.id, {
+                          ranks: Object.entries(rankDraft)
+                            .map(([id, rank]) => ({ optionId: Number(id), rank }))
+                            .sort((a, b) => a.rank - b.rank),
+                        })
+                      }
+                      className="min-h-[44px] w-full rounded-xl bg-sky-500 px-5 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-sky-400 disabled:opacity-40 sm:w-auto"
+                    >
+                      {isSubmitting
+                        ? 'Сохраняем...'
+                        : poll.hasVoted
+                          ? 'Сохранить места'
+                          : 'Подтвердить места'}
+                    </motion.button>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1175,7 +1386,7 @@ export function PollCard({
                     whileTap={canVote ? { scale: 0.97 } : undefined}
                     type="button"
                     disabled={!canVote}
-                    onClick={() => void onVote(poll.id, { optionId: activeLightboxOption.id })}
+                    onClick={() => handleSingleChoiceClick(activeLightboxOption.id)}
                     className={`inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-medium transition-colors whitespace-nowrap sm:w-auto sm:shrink-0 ${
                       poll.userVoteOptionId === activeLightboxOption.id
                         ? 'border border-sky-400/60 bg-sky-400/15 text-sky-200'

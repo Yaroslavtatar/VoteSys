@@ -144,6 +144,24 @@ export default function App() {
     }
   };
 
+  const handleUnvote = async (pollId: number) => {
+    setVoteError(null);
+    setSubmittingPollId(pollId);
+    try {
+      const res = await apiFetch<{ poll: PollDTO }>(`/api/polls/${pollId}/vote`, {
+        method: 'DELETE',
+      });
+      if (res.poll) {
+        setPolls((prev) => prev.map((p) => (p.id === pollId ? res.poll : p)));
+        setSinglePoll((prev) => (prev && prev.id === pollId ? res.poll : prev));
+      }
+    } catch (err: unknown) {
+      setVoteError(err instanceof Error ? err.message : 'Не удалось снять голос');
+    } finally {
+      setSubmittingPollId(null);
+    }
+  };
+
   const handleExitAdmin = () => {
     navigateTo('/');
     void loadBootstrap();
@@ -292,6 +310,7 @@ export default function App() {
                   isSubmitting={submittingPollId === singlePoll.id}
                   showDedicatedLink={false}
                   onVote={handleVote}
+                  onUnvote={handleUnvote}
                 />
               )}
             </div>
@@ -340,6 +359,7 @@ export default function App() {
                   submittingPollId={submittingPollId}
                   onOpenPage={(slug) => navigateTo(`/p/${slug}`)}
                   onVote={handleVote}
+                  onUnvote={handleUnvote}
                 />
               )}
             </div>

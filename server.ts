@@ -708,6 +708,41 @@ app.post('/api/polls/:id/vote', requireTelegramUser, (req: Request, res: Respons
   res.json({ poll: updated });
 });
 
+app.delete('/api/polls/:id/vote', requireTelegramUser, (req: Request, res: Response) => {
+  const tgUser = (req as Request & { tgUser: TelegramUser }).tgUser;
+  const pollId = Number(req.params.id);
+
+  if (!Number.isInteger(pollId) || pollId <= 0) {
+    res.status(400).json({ error: 'Некорректный ID опроса' });
+    return;
+  }
+
+  const poll = db
+    .prepare('SELECT id, status, allow_vote_change FROM polls WHERE id = ?')
+    .get(pollId) as { id: number; status: PollStatus; allow_vote_change: number } | undefined;
+
+  if (!poll) {
+    res.status(404).json({ error: 'Опрос не найден' });
+    return;
+  }
+  if (poll.status === 'paused') {
+    res.status(403).json({ error: 'Голосование временно приостановлено администратором' });
+    return;
+  }
+  if (poll.status === 'ended') {
+    res.status(403).json({ error: 'Голосование уже завершено' });
+    return;
+  }
+  if (poll.allow_vote_change !== 1) {
+    res.status(403).json({ error: 'Изменение и отмена голоса отключены в этом опросе' });
+    return;
+  }
+
+  db.prepare('DELETE FROM votes WHERE poll_id = ? AND telegram_id = ?').run(pollId, tgUser.telegramId);
+  const updated = buildPollsForUser(tgUser.telegramId, true, false).find((p) => p.id === pollId);
+  res.json({ poll: updated });
+});
+
 // Admin Auth & Status
 app.get('/api/admin/status', (req: Request, res: Response) => {
   const cookies = parseCookies(req);

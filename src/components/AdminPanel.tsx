@@ -160,6 +160,7 @@ export function AdminPanel({
   const [auditSearch, setAuditSearch] = useState('');
   const [confirmDeleteVoteId, setConfirmDeleteVoteId] = useState<number | null>(null);
   const [expandedOptionIds, setExpandedOptionIds] = useState<Record<number, boolean>>({});
+  const [collapsedAuditPollIds, setCollapsedAuditPollIds] = useState<Record<number, boolean>>({});
 
   // Users / Identity Verification state
   const [users, setUsers] = useState<AdminUserIdentityDTO[]>([]);
@@ -640,20 +641,54 @@ export function AdminPanel({
     });
   }, [auditRows, auditPollFilter, auditSearch]);
 
-  const selectedPollForSummary =
-    auditPollFilter !== 'all' ? polls.find((p) => String(p.id) === auditPollFilter) || null : null;
-
-  const votersByOption = useMemo(() => {
-    if (!selectedPollForSummary) return new Map<number, AdminVoteAuditRow[]>();
+  const votersByOptionAll = useMemo(() => {
     const map = new Map<number, AdminVoteAuditRow[]>();
     for (const row of auditRows) {
-      if (row.pollId !== selectedPollForSummary.id) continue;
       const list = map.get(row.optionId) || [];
       list.push(row);
       map.set(row.optionId, list);
     }
     return map;
-  }, [auditRows, selectedPollForSummary]);
+  }, [auditRows]);
+
+  const auditPollSections = useMemo(() => {
+    const q = auditSearch.trim().toLowerCase();
+    const rowsByPoll = new Map<number, AdminVoteAuditRow[]>();
+    for (const row of filteredAuditRows) {
+      const list = rowsByPoll.get(row.pollId) || [];
+      list.push(row);
+      rowsByPoll.set(row.pollId, list);
+    }
+
+    const totalByPoll = new Map<number, AdminVoteAuditRow[]>();
+    for (const row of auditRows) {
+      const list = totalByPoll.get(row.pollId) || [];
+      list.push(row);
+      totalByPoll.set(row.pollId, list);
+    }
+
+    return polls
+      .filter((p) => auditPollFilter === 'all' || String(p.id) === auditPollFilter)
+      .map((poll) => {
+        const rows = rowsByPoll.get(poll.id) || [];
+        const allPollRows = totalByPoll.get(poll.id) || [];
+        const uniqueVotersCount = new Set(allPollRows.map((r) => r.telegramId)).size;
+        return {
+          poll,
+          rows,
+          totalRowsCount: allPollRows.length,
+          uniqueVotersCount,
+        };
+      })
+      .filter((section) => {
+        if (!q || auditPollFilter !== 'all') return true;
+        return (
+          section.rows.length > 0 ||
+          section.poll.title.toLowerCase().includes(q) ||
+          section.poll.slug.toLowerCase().includes(q)
+        );
+      });
+  }, [polls, filteredAuditRows, auditRows, auditPollFilter, auditSearch]);
 
   const filteredUsers = useMemo(() => {
     const q = usersSearch.trim().toLowerCase();
@@ -1448,7 +1483,7 @@ export function AdminPanel({
                 aria-label="Фильтр по опросу"
                 className="rounded-xl border border-white/10 bg-[#111520] px-3.5 py-2 text-sm text-slate-200 focus:border-sky-400 focus:outline-none"
               >
-                <option value="all">Все голосования</option>
+                <option value="all">Все голосования ({polls.length})</option>
                 {polls.map((p) => (
                   <option key={p.id} value={String(p.id)}>
                     {p.title}
@@ -1468,212 +1503,334 @@ export function AdminPanel({
               </div>
             </div>
 
-            <a
-              href={`/api/admin/audit/export.csv${
-                auditPollFilter !== 'all' ? `?pollId=${encodeURIComponent(auditPollFilter)}` : ''
-              }`}
-              download
-              className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.04] px-4 py-2 text-xs font-medium text-slate-100 transition-colors hover:bg-white/[0.08] whitespace-nowrap shrink-0"
-            >
-              <Download className="h-4 w-4 text-sky-400" />
-              <span>Экспорт CSV</span>
-            </a>
+            <div className="flex flex-wrap items-center gap-2">
+              {auditPollSections.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const allCollapsed = auditPollSections.every((s) => collapsedAuditPollIds[s.poll.id]);
+                    if (allCollapsed) {
+                      setCollapsedAuditPollIds({});
+                    } else {
+                      const next: Record<number, boolean> = {};
+                      for (const s of auditPollSections) next[s.poll.id] = true;
+                      setCollapsedAuditPollIds(next);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-2 text-xs font-medium text-slate-300 transition-colors hover:bg-white/[0.08] whitespace-nowrap shrink-0"
+                >
+                  {auditPollSections.every((s) => collapsedAuditPollIds[s.poll.id])
+                    ? 'Развернуть все'
+                    : 'Свернуть все'}
+                </button>
+              )}
+
+              <a
+                href={`/api/admin/audit/export.csv${
+                  auditPollFilter !== 'all' ? `?pollId=${encodeURIComponent(auditPollFilter)}` : ''
+                }`}
+                download
+                className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.04] px-4 py-2 text-xs font-medium text-slate-100 transition-colors hover:bg-white/[0.08] whitespace-nowrap shrink-0"
+              >
+                <Download className="h-4 w-4 text-sky-400" />
+                <span>Экспорт CSV</span>
+              </a>
+            </div>
           </div>
 
-          {selectedPollForSummary && (
-            <div className="rounded-2xl border border-white/[0.08] bg-[#111520] p-5">
-              <h3 className="text-sm font-semibold text-slate-200">
-                Сводка по опросу: {selectedPollForSummary.title}
-              </h3>
-              <p className="mt-1 text-xs text-slate-400">
-                Нажмите на вариант, чтобы посмотреть список всех проголосовавших за него участников.
-              </p>
+          {auditPollSections.length === 0 ? (
+            <div className="rounded-2xl border border-white/[0.08] bg-[#111520] px-6 py-12 text-center text-sm text-slate-400">
+              {polls.length === 0
+                ? 'Опросов пока нет. Создайте первое голосование во вкладке «Опросы».'
+                : 'По вашему запросу голосования или голоса не найдены.'}
+            </div>
+          ) : (
+            <div className="space-y-6">
+              {auditPollSections.map(({ poll, rows, totalRowsCount, uniqueVotersCount }) => {
+                const isCollapsed = Boolean(collapsedAuditPollIds[poll.id]);
+                const statusBadge = POLL_STATUS_BADGE[poll.status];
+                const isSearching = Boolean(auditSearch.trim());
 
-              <div className="mt-4 space-y-3">
-                {selectedPollForSummary.options.map((opt) => {
-                  const voters = votersByOption.get(opt.id) || [];
-                  const expanded = Boolean(expandedOptionIds[opt.id]);
-
-                  return (
-                    <div key={opt.id} className="rounded-xl border border-white/[0.06] bg-[#0A0D14] p-3.5 space-y-2">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedOptionIds((prev) => ({ ...prev, [opt.id]: !prev[opt.id] }))
-                        }
-                        className="flex w-full items-center justify-between gap-3 text-left text-xs"
-                      >
-                        <span className="flex items-center gap-2 text-slate-200 min-w-0">
-                          <span className="font-mono-tabular text-sky-400">#{opt.displayNumber}</span>
-                          <span className="truncate font-medium">{opt.label}</span>
-                        </span>
-                        <span className="flex items-center gap-2 font-mono-tabular text-slate-300 shrink-0">
-                          {selectedPollForSummary.type === 'rating' ? (
-                            <span>
-                              {(opt.averageScore ?? 0).toFixed(1)}/{selectedPollForSummary.ratingScale} ({opt.voteCount ?? 0})
-                            </span>
-                          ) : selectedPollForSummary.type === 'ranked' ? (
-                            <span>
-                              {opt.points ?? 0} б. ({opt.percentage ?? 0}%)
-                            </span>
-                          ) : (
-                            <span>
-                              {opt.voteCount ?? 0} ({opt.percentage ?? 0}%)
-                            </span>
-                          )}
-                          {expanded ? (
-                            <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
-                          ) : (
-                            <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
-                          )}
-                        </span>
-                      </button>
-
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]">
-                        <div
-                          className="h-full bg-sky-400/70 transition-[width] duration-300"
-                          style={{ width: `${opt.percentage ?? 0}%` }}
-                        />
+                return (
+                  <section
+                    key={poll.id}
+                    className="overflow-hidden rounded-2xl border border-white/[0.08] bg-[#111520]"
+                  >
+                    {/* Per-poll Header */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] bg-white/[0.02] px-5 py-4">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                          <span className="font-medium text-sky-300">
+                            {POLL_TYPE_LABELS[poll.type]}
+                          </span>
+                          <span className="text-slate-600">·</span>
+                          <span className={`font-medium ${statusBadge.cls}`}>
+                            {statusBadge.label}
+                          </span>
+                          <span className="text-slate-600">·</span>
+                          <span className="font-mono-tabular text-slate-400">
+                            Участников: {uniqueVotersCount}
+                          </span>
+                          <span className="text-slate-600">·</span>
+                          <span className="font-mono-tabular text-slate-400">
+                            {isSearching
+                              ? `Найдено записей: ${rows.length} из ${totalRowsCount}`
+                              : `Голосов (записей): ${totalRowsCount}`}
+                          </span>
+                        </div>
+                        <h3 className="font-display mt-1 truncate text-base font-semibold text-slate-100">
+                          {poll.title}
+                        </h3>
                       </div>
 
-                      {expanded && (
-                        <div className="border-t border-white/[0.06] pt-2.5">
-                          {voters.length === 0 ? (
-                            <p className="text-xs text-slate-500">За этот вариант пока не голосовали</p>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <a
+                          href={`/api/admin/audit/export.csv?pollId=${poll.id}`}
+                          download
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#0A0D14] px-3 py-1.5 text-xs text-slate-200 transition-colors hover:bg-white/[0.06] whitespace-nowrap"
+                          title="Скачать CSV только по этому опросу"
+                        >
+                          <Download className="h-3.5 w-3.5 text-sky-400" />
+                          <span>CSV</span>
+                        </a>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCollapsedAuditPollIds((prev) => ({
+                              ...prev,
+                              [poll.id]: !prev[poll.id],
+                            }))
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#0A0D14] px-3 py-1.5 text-xs text-slate-300 transition-colors hover:bg-white/[0.06] whitespace-nowrap"
+                        >
+                          <span>{isCollapsed ? 'Развернуть' : 'Свернуть'}</span>
+                          {isCollapsed ? (
+                            <ChevronDown className="h-3.5 w-3.5" />
                           ) : (
-                            <div className="flex flex-wrap gap-2">
-                              {voters.map((v) => {
-                                const valBadge = formatVoteValueLabel(v.pollType, v.voteValue);
-                                return (
-                                  <button
-                                    key={v.voteId}
-                                    type="button"
-                                    onClick={() => setSelectedUserId(v.telegramId)}
-                                    className="inline-flex items-center gap-2 rounded-lg border border-white/10 bg-[#111520] px-2.5 py-1.5 text-xs text-slate-200 hover:border-sky-400/40"
-                                  >
-                                    <span className="font-medium">
-                                      {v.username ? `@${v.username}` : v.firstName}
-                                    </span>
-                                    <span className="font-mono-tabular text-[11px] text-slate-400">
-                                      ID {v.telegramId}
-                                    </span>
-                                    {valBadge && (
-                                      <span className="font-mono-tabular text-[11px] text-sky-300">
-                                        · {valBadge}
-                                      </span>
-                                    )}
-                                  </button>
-                                );
-                              })}
-                            </div>
+                            <ChevronUp className="h-3.5 w-3.5" />
                           )}
-                        </div>
-                      )}
+                        </button>
+                      </div>
                     </div>
-                  );
-                })}
-              </div>
+
+                    {!isCollapsed && (
+                      <div className="space-y-5 p-5">
+                        {/* Per-option summary with expandable voter list */}
+                        <div className="space-y-2.5">
+                          <div className="flex items-center justify-between text-xs text-slate-400">
+                            <span>Распределение по вариантам (нажмите, чтобы увидеть проголосовавших)</span>
+                          </div>
+                          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                            {poll.options.map((opt) => {
+                              const voters = votersByOptionAll.get(opt.id) || [];
+                              const expanded = Boolean(expandedOptionIds[opt.id]);
+
+                              return (
+                                <div
+                                  key={opt.id}
+                                  className="rounded-xl border border-white/[0.06] bg-[#0A0D14] p-3 space-y-2"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedOptionIds((prev) => ({
+                                        ...prev,
+                                        [opt.id]: !prev[opt.id],
+                                      }))
+                                    }
+                                    className="flex w-full items-center justify-between gap-3 text-left text-xs"
+                                  >
+                                    <span className="flex items-center gap-2 text-slate-200 min-w-0">
+                                      <span className="font-mono-tabular text-sky-400">
+                                        #{opt.displayNumber}
+                                      </span>
+                                      <span className="truncate font-medium">{opt.label}</span>
+                                    </span>
+                                    <span className="flex items-center gap-2 font-mono-tabular text-slate-300 shrink-0">
+                                      {poll.type === 'rating' ? (
+                                        <span>
+                                          {(opt.averageScore ?? 0).toFixed(1)}/{poll.ratingScale} (
+                                          {opt.voteCount ?? 0})
+                                        </span>
+                                      ) : poll.type === 'ranked' ? (
+                                        <span>
+                                          {opt.points ?? 0} б. ({opt.percentage ?? 0}%)
+                                        </span>
+                                      ) : (
+                                        <span>
+                                          {opt.voteCount ?? 0} ({opt.percentage ?? 0}%)
+                                        </span>
+                                      )}
+                                      {expanded ? (
+                                        <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
+                                      ) : (
+                                        <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                                      )}
+                                    </span>
+                                  </button>
+
+                                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]">
+                                    <div
+                                      className="h-full bg-sky-400/70 transition-[width] duration-300"
+                                      style={{ width: `${opt.percentage ?? 0}%` }}
+                                    />
+                                  </div>
+
+                                  {expanded && (
+                                    <div className="border-t border-white/[0.06] pt-2.5">
+                                      {voters.length === 0 ? (
+                                        <p className="text-xs text-slate-500">
+                                          За этот вариант пока не голосовали
+                                        </p>
+                                      ) : (
+                                        <div className="flex flex-wrap gap-1.5">
+                                          {voters.map((v) => {
+                                            const valBadge = formatVoteValueLabel(
+                                              v.pollType,
+                                              v.voteValue
+                                            );
+                                            return (
+                                              <button
+                                                key={v.voteId}
+                                                type="button"
+                                                onClick={() => setSelectedUserId(v.telegramId)}
+                                                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111520] px-2.5 py-1 text-xs text-slate-200 hover:border-sky-400/40"
+                                              >
+                                                <span className="font-medium">
+                                                  {v.username ? `@${v.username}` : v.firstName}
+                                                </span>
+                                                <span className="font-mono-tabular text-[11px] text-slate-400">
+                                                  ID {v.telegramId}
+                                                </span>
+                                                {valBadge && (
+                                                  <span className="font-mono-tabular text-[11px] text-sky-300">
+                                                    · {valBadge}
+                                                  </span>
+                                                )}
+                                              </button>
+                                            );
+                                          })}
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Per-poll Audit Table */}
+                        <div className="overflow-x-auto rounded-xl border border-white/[0.06] bg-[#0A0D14]">
+                          <table className="w-full text-left text-sm">
+                            <thead className="border-b border-white/[0.06] text-xs text-slate-400">
+                              <tr>
+                                <th className="px-4 py-2.5 font-medium">Время</th>
+                                <th className="px-4 py-2.5 font-medium">Telegram ID</th>
+                                <th className="px-4 py-2.5 font-medium">Пользователь / Юз</th>
+                                <th className="px-4 py-2.5 font-medium">Выбор</th>
+                                <th className="px-4 py-2.5 font-medium text-right">Действие</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-white/[0.05]">
+                              {rows.length === 0 ? (
+                                <tr>
+                                  <td
+                                    colSpan={5}
+                                    className="px-4 py-6 text-center text-xs text-slate-500"
+                                  >
+                                    {isSearching
+                                      ? 'По поисковому запросу в этом опросе совпадений нет'
+                                      : 'В этом опросе пока нет голосов'}
+                                  </td>
+                                </tr>
+                              ) : (
+                                rows.map((row) => {
+                                  const valueTag = formatVoteValueLabel(
+                                    row.pollType,
+                                    row.voteValue
+                                  );
+                                  return (
+                                    <tr key={row.voteId} className="hover:bg-white/[0.02]">
+                                      <td className="font-mono-tabular whitespace-nowrap px-4 py-2.5 text-xs text-slate-400">
+                                        {new Date(row.updatedAt).toLocaleString('ru-RU', {
+                                          day: '2-digit',
+                                          month: '2-digit',
+                                          hour: '2-digit',
+                                          minute: '2-digit',
+                                        })}
+                                      </td>
+                                      <td className="font-mono-tabular whitespace-nowrap px-4 py-2.5 text-xs text-slate-200">
+                                        <button
+                                          type="button"
+                                          onClick={() => setSelectedUserId(row.telegramId)}
+                                          className="text-sky-300 hover:underline"
+                                          title="Открыть карточку проверки личности"
+                                        >
+                                          {row.telegramId}
+                                        </button>
+                                      </td>
+                                      <td className="px-4 py-2.5 text-xs text-slate-200">
+                                        <button
+                                          type="button"
+                                          onClick={() => setSelectedUserId(row.telegramId)}
+                                          className="text-left hover:text-sky-300"
+                                        >
+                                          <div className="font-medium">
+                                            {[row.firstName, row.lastName].filter(Boolean).join(' ')}
+                                          </div>
+                                          {row.username ? (
+                                            <div className="text-sky-400">@{row.username}</div>
+                                          ) : (
+                                            <div className="text-slate-500">без @username</div>
+                                          )}
+                                        </button>
+                                      </td>
+                                      <td className="px-4 py-2.5 text-xs text-slate-200">
+                                        <span className="font-mono-tabular text-sky-400 mr-1.5">
+                                          #{row.displayNumber}
+                                        </span>
+                                        <span>{row.optionLabel}</span>
+                                        {valueTag && (
+                                          <span className="ml-2 font-mono-tabular text-[11px] text-amber-300">
+                                            ({valueTag})
+                                          </span>
+                                        )}
+                                      </td>
+                                      <td className="whitespace-nowrap px-4 py-2.5 text-right">
+                                        {confirmDeleteVoteId === row.voteId ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => void handleAnnulVote(row.voteId)}
+                                            className="rounded-lg bg-rose-500 px-2.5 py-1 text-xs font-medium text-white"
+                                          >
+                                            Подтвердить
+                                          </button>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() => setConfirmDeleteVoteId(row.voteId)}
+                                            className="rounded-lg border border-rose-500/20 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/10"
+                                          >
+                                            Аннулировать
+                                          </button>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+                  </section>
+                );
+              })}
             </div>
           )}
-
-          <div className="overflow-x-auto rounded-2xl border border-white/[0.08] bg-[#111520]">
-            <table className="w-full text-left text-sm">
-              <thead className="border-b border-white/[0.08] text-xs text-slate-400">
-                <tr>
-                  <th className="px-4 py-3 font-medium">Время</th>
-                  <th className="px-4 py-3 font-medium">Telegram ID</th>
-                  <th className="px-4 py-3 font-medium">Пользователь / Юз</th>
-                  <th className="px-4 py-3 font-medium">Опрос</th>
-                  <th className="px-4 py-3 font-medium">Выбор</th>
-                  <th className="px-4 py-3 font-medium text-right">Действие</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-white/[0.06]">
-                {filteredAuditRows.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="px-4 py-10 text-center text-sm text-slate-400">
-                      Голосов по выбранному фильтру пока нет
-                    </td>
-                  </tr>
-                ) : (
-                  filteredAuditRows.map((row) => {
-                    const valueTag = formatVoteValueLabel(row.pollType, row.voteValue);
-                    return (
-                      <tr key={row.voteId} className="hover:bg-white/[0.02]">
-                        <td className="font-mono-tabular whitespace-nowrap px-4 py-3 text-xs text-slate-400">
-                          {new Date(row.updatedAt).toLocaleString('ru-RU', {
-                            day: '2-digit',
-                            month: '2-digit',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
-                        </td>
-                        <td className="font-mono-tabular whitespace-nowrap px-4 py-3 text-xs text-slate-200">
-                          <button
-                            type="button"
-                            onClick={() => setSelectedUserId(row.telegramId)}
-                            className="text-sky-300 hover:underline"
-                            title="Открыть карточку проверки личности"
-                          >
-                            {row.telegramId}
-                          </button>
-                        </td>
-                        <td className="px-4 py-3 text-xs text-slate-200">
-                          <button
-                            type="button"
-                            onClick={() => setSelectedUserId(row.telegramId)}
-                            className="text-left hover:text-sky-300"
-                          >
-                            <div className="font-medium">
-                              {[row.firstName, row.lastName].filter(Boolean).join(' ')}
-                            </div>
-                            {row.username ? (
-                              <div className="text-sky-400">@{row.username}</div>
-                            ) : (
-                              <div className="text-slate-500">без @username</div>
-                            )}
-                          </button>
-                        </td>
-                        <td className="max-w-[200px] truncate px-4 py-3 text-xs text-slate-300">
-                          {row.pollTitle}
-                        </td>
-                        <td className="px-4 py-3 text-xs text-slate-200">
-                          <span className="font-mono-tabular text-sky-400 mr-1.5">
-                            #{row.displayNumber}
-                          </span>
-                          <span>{row.optionLabel}</span>
-                          {valueTag && (
-                            <span className="ml-2 font-mono-tabular text-[11px] text-amber-300">
-                              ({valueTag})
-                            </span>
-                          )}
-                        </td>
-                        <td className="whitespace-nowrap px-4 py-3 text-right">
-                          {confirmDeleteVoteId === row.voteId ? (
-                            <button
-                              type="button"
-                              onClick={() => void handleAnnulVote(row.voteId)}
-                              className="rounded-lg bg-rose-500 px-2.5 py-1 text-xs font-medium text-white"
-                            >
-                              Подтвердить
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteVoteId(row.voteId)}
-                              className="rounded-lg border border-rose-500/20 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/10"
-                            >
-                              Аннулировать
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
         </div>
       )}
 

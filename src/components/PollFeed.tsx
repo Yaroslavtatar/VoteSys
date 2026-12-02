@@ -8,6 +8,7 @@ interface PollFeedProps {
   submittingPollId: number | null;
   onOpenPage: (slug: string) => void;
   onVote: (pollId: number, payload: VotePayload) => Promise<void>;
+  onUnvote: (pollId: number) => Promise<void>;
 }
 
 export function PollFeed({
@@ -16,6 +17,7 @@ export function PollFeed({
   submittingPollId,
   onOpenPage,
   onVote,
+  onUnvote,
 }: PollFeedProps) {
   const visiblePolls = polls.filter((p) => (filter === 'all' ? true : p.type === filter));
 
@@ -56,6 +58,7 @@ export function PollFeed({
             showDedicatedLink
             onOpenPage={onOpenPage}
             onVote={onVote}
+            onUnvote={onUnvote}
           />
         </motion.div>
       ))}
