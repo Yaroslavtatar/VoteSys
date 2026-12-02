@@ -15,7 +15,7 @@ sudo ./install.sh
 curl -fsSL https://raw.githubusercontent.com/Yaroslavtatar/VoteSys/main/install.sh | sudo bash
 ```
 
-Интерактивный установщик ставит Node.js 22, git, ffmpeg, nginx и certbot, создаёт пользователя `votesys`, собирает сайт, спрашивает токен бота, пароль админа, Telegram ID админов и домен (nginx + HTTPS от Let's Encrypt) и запускает systemd-службу `votesys`.
+Интерактивный установщик ставит git, ffmpeg, nginx и certbot (Node.js 22+ должен быть уже установлен: скрипт его не устанавливает и не меняет), создаёт пользователя `votesys`, собирает сайт, спрашивает токен бота, пароль админа, Telegram ID админов и домен (nginx + HTTPS от Let's Encrypt) и запускает systemd-службу `votesys`.
 
 | Команда | Что делает |
 | --- | --- |

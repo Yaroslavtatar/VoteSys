@@ -184,7 +184,7 @@ node_major() { command -v node >/dev/null 2>&1 && node -p 'process.versions.node
 install_dependencies() {
   step "Системные зависимости"
   case "$PKG" in
-    apt) pkg_install ca-certificates curl git openssl build-essential python3 make g++ gnupg || die "Не удалось установить базовые пакеты" ;;
+    apt) pkg_install ca-certificates curl git openssl build-essential python3 make g++ || die "Не удалось установить базовые пакеты" ;;
     *)   pkg_install ca-certificates curl git openssl gcc-c++ make python3 tar gzip || die "Не удалось установить базовые пакеты" ;;
   esac
   ok "Базовые пакеты на месте"
@@ -195,27 +195,13 @@ install_dependencies() {
     else warn "ffmpeg недоступен в репозиториях — WAV-файлы не будут сжиматься (не критично)"; fi
   fi
 
+  # Node.js скрипт не устанавливает и не трогает: используется тот, что уже есть в системе
+  command -v node >/dev/null 2>&1 || die "Node.js не найден в PATH (${PATH}). Установите его сами (нужен >= ${MIN_NODE_MAJOR}, в /usr/bin или /usr/local/bin) и запустите установку снова"
+  command -v npm >/dev/null 2>&1 || die "npm не найден в PATH. Установите его вместе с Node.js"
   if (( $(node_major) < MIN_NODE_MAJOR )); then
-    if command -v node >/dev/null 2>&1; then
-      warn "Найден Node.js $(node -v) ($(command -v node)), но нужен >= ${MIN_NODE_MAJOR} (better-sqlite3 13, vite 8)."
-      ask_yn "Установить Node.js ${MIN_NODE_MAJOR}.x системно? Старый не удаляется" y \
-        || die "Нужен Node.js >= ${MIN_NODE_MAJOR}. Обновите его и запустите установку снова"
-    else
-      info "Node.js не найден в PATH пользователя root (${PATH})."
-      info "Если он стоит через nvm/в домашнем каталоге, root и служба его не видят: нужен системный Node.js."
-    fi
-    info "Устанавливаю Node.js ${MIN_NODE_MAJOR}.x (NodeSource)"
-    local tmp; tmp=$(mktemp)
-    if [[ "$PKG" == "apt" ]]; then
-      curl -fsSL "https://deb.nodesource.com/setup_${MIN_NODE_MAJOR}.x" -o "$tmp"
-    else
-      curl -fsSL "https://rpm.nodesource.com/setup_${MIN_NODE_MAJOR}.x" -o "$tmp"
-    fi
-    bash "$tmp"; rm -f "$tmp"
-    pkg_install nodejs || die "Не удалось установить Node.js"
+    warn "Node.js $(node -v) старше рекомендуемого ${MIN_NODE_MAJOR} (better-sqlite3 13 и vite 8 могут не собраться). Продолжаю с тем, что есть"
   fi
-  (( $(node_major) >= MIN_NODE_MAJOR )) || die "Нужен Node.js >= ${MIN_NODE_MAJOR}, найден $(node -v 2>/dev/null || echo 'отсутствует')"
-  ok "Node.js $(node -v), npm $(npm -v)"
+  ok "Node.js $(node -v), npm $(npm -v) ($(command -v node))"
 }
 
 ensure_user() {
