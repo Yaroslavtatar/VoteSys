@@ -3,6 +3,8 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  Bell,
+  BellOff,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -20,6 +22,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Send,
   ShieldAlert,
   ShieldCheck,
   StopCircle,
@@ -36,6 +39,8 @@ import type {
   AdminStatusDTO,
   AdminUserIdentityDTO,
   AdminVoteAuditRow,
+  BotReminderStatsDTO,
+  BotRemindResponseDTO,
   MusicSettingsDTO,
   MusicTrackDTO,
   PollDTO,
@@ -180,6 +185,11 @@ export function AdminPanel({
   const [uploadingAudio, setUploadingAudio] = useState(false);
   const [savingMusicSettings, setSavingMusicSettings] = useState(false);
 
+  // Bot reminders state
+  const [botStats, setBotStats] = useState<BotReminderStatsDTO | null>(null);
+  const [sendingReminderPollId, setSendingReminderPollId] = useState<number | 'all' | null>(null);
+  const [savingBotSettings, setSavingBotSettings] = useState(false);
+
   const showToast = (kind: 'ok' | 'err', text: string) => {
     setNotice({ kind, text });
     window.setTimeout(() => {
@@ -211,16 +221,18 @@ export function AdminPanel({
 
   const loadAdminData = useCallback(async () => {
     try {
-      const [pollsRes, auditRes, usersRes, musicRes] = await Promise.all([
+      const [pollsRes, auditRes, usersRes, musicRes, botStatsRes] = await Promise.all([
         apiFetch<{ polls: PollDTO[] }>('/api/admin/polls'),
         apiFetch<{ rows: AdminVoteAuditRow[] }>('/api/admin/audit'),
         apiFetch<{ users: AdminUserIdentityDTO[] }>('/api/admin/users'),
         apiFetch<{ music: MusicSettingsDTO }>('/api/admin/music'),
+        apiFetch<{ stats: BotReminderStatsDTO }>('/api/admin/bot/stats'),
       ]);
       setPolls(pollsRes.polls);
       setAuditRows(auditRes.rows);
       setUsers(usersRes.users);
       setMusic(musicRes.music);
+      setBotStats(botStatsRes.stats);
     } catch (err: unknown) {
       showToast('err', err instanceof Error ? err.message : 'Ошибка загрузки данных админки');
     }
@@ -512,6 +524,52 @@ export function AdminPanel({
       showToast('err', err instanceof Error ? err.message : 'Ошибка проверки Telegram');
     } finally {
       setVerifyingTgId(null);
+    }
+  };
+
+  const handleToggleAutoRemind = async () => {
+    if (!botStats) return;
+    setSavingBotSettings(true);
+    try {
+      const res = await apiFetch<{ stats: BotReminderStatsDTO }>('/api/admin/bot/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ autoRemindEnabled: !botStats.autoRemindEnabled }),
+      });
+      setBotStats(res.stats);
+      showToast(
+        'ok',
+        res.stats.autoRemindEnabled
+          ? 'Автонапоминания в боте включены'
+          : 'Автонапоминания в боте поставлены на паузу'
+      );
+    } catch (err: unknown) {
+      showToast('err', err instanceof Error ? err.message : 'Ошибка сохранения настроек бота');
+    } finally {
+      setSavingBotSettings(false);
+    }
+  };
+
+  const handleSendBotReminder = async (pollId?: number) => {
+    setSendingReminderPollId(pollId ?? 'all');
+    try {
+      const res = await apiFetch<{ result: BotRemindResponseDTO }>('/api/admin/bot/remind', {
+        method: 'POST',
+        body: JSON.stringify(pollId ? { pollId } : {}),
+      });
+      const r = res.result;
+      if (r.targetUsersCount === 0) {
+        showToast('err', 'Нет пользователей, запустивших бота с включёнными напоминаниями');
+      } else if (r.sentCount === 0) {
+        showToast('ok', 'Все доступные участники бота уже проголосовали');
+      } else {
+        showToast('ok', `Напоминания отправлены в Telegram: ${r.sentCount} чел.`);
+      }
+      const statsRes = await apiFetch<{ stats: BotReminderStatsDTO }>('/api/admin/bot/stats');
+      setBotStats(statsRes.stats);
+    } catch (err: unknown) {
+      showToast('err', err instanceof Error ? err.message : 'Не удалось отправить напоминания');
+    } finally {
+      setSendingReminderPollId(null);
     }
   };
 
@@ -1000,6 +1058,66 @@ export function AdminPanel({
             )}
           </div>
 
+          {!showPollForm && botStats?.botReady && (
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-white/[0.08] bg-[#111520] px-5 py-4">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                  <span className="font-medium text-sky-300">
+                    @{botStats.botUsername}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono-tabular">
+                    В боте: {botStats.reachableUsersCount} чел.
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono-tabular">
+                    С уведомлениями: {botStats.remindersEnabledCount}
+                  </span>
+                </div>
+                <p className="text-sm text-slate-200">
+                  Умные напоминания в Telegram о непройденных опросах
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={savingBotSettings}
+                  onClick={() => void handleToggleAutoRemind()}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                    botStats.autoRemindEnabled
+                      ? 'border-emerald-400/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/15'
+                      : 'border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200'
+                  } disabled:opacity-50`}
+                >
+                  {botStats.autoRemindEnabled ? (
+                    <Bell className="h-3.5 w-3.5" />
+                  ) : (
+                    <BellOff className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    Авто ({botStats.remindIntervalHours}ч):{' '}
+                    {botStats.autoRemindEnabled ? 'Вкл' : 'Выкл'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={sendingReminderPollId !== null}
+                  onClick={() => void handleSendBotReminder()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/35 bg-sky-400/15 px-3.5 py-2 text-xs font-medium text-sky-100 transition-colors hover:bg-sky-400/25 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  <span>
+                    {sendingReminderPollId === 'all'
+                      ? 'Отправка...'
+                      : 'Напомнить непроголосовавшим'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {showPollForm && (
             <form
               onSubmit={(e) => void handleSavePoll(e)}
@@ -1396,6 +1514,20 @@ export function AdminPanel({
 
                     {poll.status === 'active' && (
                       <>
+                        {botStats?.botReady && (
+                          <button
+                            type="button"
+                            disabled={sendingReminderPollId !== null}
+                            onClick={() => void handleSendBotReminder(poll.id)}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/25 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-400/10 disabled:opacity-50"
+                            title="Отправить напоминание в боте тем, кто ещё не проголосовал"
+                          >
+                            <Bell className="h-3.5 w-3.5" />
+                            <span>
+                              {sendingReminderPollId === poll.id ? 'Отправка...' : 'Напомнить'}
+                            </span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => void handleSetPollStatus(poll, 'paused')}

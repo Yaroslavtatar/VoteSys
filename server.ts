@@ -19,9 +19,11 @@ import { optimizeUploadedAudio, optimizeUploadedImage } from './server/media.ts'
 import {
   ensureBotIdentity,
   fetchTelegramChatProfile,
+  getBotReminderStats,
   getBotToken,
   getDiscoveredBotUsername,
   isTelegramBotReady,
+  sendPollRemindersToUnvoted,
   startTelegramBotPolling,
 } from './server/bot.ts';
 import {
@@ -1583,6 +1585,37 @@ app.delete('/api/admin/music/tracks/:id', requireAdmin, (req: Request, res: Resp
   }
   db.prepare('DELETE FROM music_tracks WHERE id = ?').run(id);
   res.json({ music: buildMusicSettings(true) });
+});
+
+// Admin Bot Reminders & Stats
+app.get('/api/admin/bot/stats', requireAdmin, (_req: Request, res: Response) => {
+  res.json({ stats: getBotReminderStats() });
+});
+
+app.put('/api/admin/bot/settings', requireAdmin, (req: Request, res: Response) => {
+  if (typeof req.body?.autoRemindEnabled === 'boolean') {
+    setSetting('bot_auto_remind_enabled', req.body.autoRemindEnabled ? 'true' : 'false');
+  }
+  if (typeof req.body?.remindIntervalHours === 'number' && Number.isFinite(req.body.remindIntervalHours)) {
+    const clamped = Math.min(168, Math.max(1, Math.round(req.body.remindIntervalHours)));
+    setSetting('bot_remind_interval_hours', String(clamped));
+  }
+  res.json({ stats: getBotReminderStats() });
+});
+
+app.post('/api/admin/bot/remind', requireAdmin, async (req: Request, res: Response) => {
+  const pollIdRaw = req.body?.pollId;
+  let pollId: number | undefined;
+  if (pollIdRaw !== undefined && pollIdRaw !== null) {
+    const num = Number(pollIdRaw);
+    if (!Number.isInteger(num) || num <= 0) {
+      res.status(400).json({ error: 'Некорректный ID опроса' });
+      return;
+    }
+    pollId = num;
+  }
+  const result = await sendPollRemindersToUnvoted({ pollId, kind: 'manual' });
+  res.json({ result });
 });
 
 // JSON error handler for API routes (prevents HTML 500 on multer or body parse errors)

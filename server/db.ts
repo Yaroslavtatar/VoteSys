@@ -245,6 +245,25 @@ export function initDatabase(): void {
       expires_at TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS bot_user_prefs (
+      telegram_id TEXT PRIMARY KEY REFERENCES users(telegram_id) ON DELETE CASCADE,
+      bot_chat_id INTEGER,
+      reminders_enabled INTEGER NOT NULL DEFAULT 1,
+      last_reminded_at TEXT,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS bot_reminder_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      telegram_id TEXT NOT NULL REFERENCES users(telegram_id) ON DELETE CASCADE,
+      poll_id INTEGER NOT NULL REFERENCES polls(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL DEFAULT 'auto',
+      sent_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_bot_reminder_lookup
+      ON bot_reminder_log(telegram_id, poll_id, sent_at);
   `);
 
   const setSettingIfMissing = db.prepare(
@@ -254,6 +273,8 @@ export function initDatabase(): void {
   setSettingIfMissing.run('music_autoplay', 'true');
   setSettingIfMissing.run('music_loop', 'true');
   setSettingIfMissing.run('music_volume', '0.10');
+  setSettingIfMissing.run('bot_auto_remind_enabled', 'true');
+  setSettingIfMissing.run('bot_remind_interval_hours', '24');
 
   const pollCountRow = db.prepare('SELECT COUNT(*) as cnt FROM polls').get() as { cnt: number };
   if (pollCountRow.cnt === 0) {

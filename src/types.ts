@@ -159,3 +159,18 @@ export interface TelegramVerifyResultDTO {
   errorMessage?: string;
 }
 
+export interface BotReminderStatsDTO {
+  botReady: boolean;
+  botUsername: string | null;
+  reachableUsersCount: number;
+  remindersEnabledCount: number;
+  autoRemindEnabled: boolean;
+  remindIntervalHours: number;
+}
+
+export interface BotRemindResponseDTO {
+  sentCount: number;
+  skippedCount: number;
+  failedCount: number;
+  targetUsersCount: number;
+}
