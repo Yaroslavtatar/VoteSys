@@ -52,6 +52,17 @@ async function callTelegramApi<T>(method: string, body?: Record<string, unknown>
   return json.ok && json.result !== undefined ? json.result : null;
 }
 
+export interface TelegramChatProfile {
+  reachable: boolean;
+  telegramId: string;
+  username: string | null;
+  firstName: string | null;
+  lastName: string | null;
+  bio: string | null;
+  hasPrivateForwards: boolean;
+  errorMessage?: string;
+}
+
 export async function ensureBotIdentity(): Promise<string | null> {
   if (cachedBotUsername) return cachedBotUsername;
   const token = getBotToken();
@@ -65,6 +76,70 @@ export async function ensureBotIdentity(): Promise<string | null> {
     // fallback to env if transient error
   }
   return getDiscoveredBotUsername();
+}
+
+export async function fetchTelegramChatProfile(telegramId: string): Promise<TelegramChatProfile> {
+  const token = getBotToken();
+  if (!token) {
+    return {
+      reachable: false,
+      telegramId,
+      username: null,
+      firstName: null,
+      lastName: null,
+      bio: null,
+      hasPrivateForwards: false,
+      errorMessage: 'TELEGRAM_BOT_TOKEN не настроен на сервере',
+    };
+  }
+
+  try {
+    const chat = await callTelegramApi<{
+      id: number;
+      username?: string;
+      first_name?: string;
+      last_name?: string;
+      bio?: string;
+      has_private_forwards?: boolean;
+    }>('getChat', { chat_id: Number(telegramId) });
+
+    if (!chat) {
+      return {
+        reachable: false,
+        telegramId,
+        username: null,
+        firstName: null,
+        lastName: null,
+        bio: null,
+        hasPrivateForwards: false,
+        errorMessage: 'Telegram не вернул данные профиля',
+      };
+    }
+
+    return {
+      reachable: true,
+      telegramId: String(chat.id),
+      username: chat.username || null,
+      firstName: chat.first_name || null,
+      lastName: chat.last_name || null,
+      bio: chat.bio || null,
+      hasPrivateForwards: Boolean(chat.has_private_forwards),
+    };
+  } catch (err: unknown) {
+    return {
+      reachable: false,
+      telegramId,
+      username: null,
+      firstName: null,
+      lastName: null,
+      bio: null,
+      hasPrivateForwards: false,
+      errorMessage:
+        err instanceof Error
+          ? `Не удалось получить профиль из Telegram (${err.message})`
+          : 'Пользователь недоступен для бота',
+    };
+  }
 }
 
 function confirmAuthRequestByTokenOrCode(secretInput: string, from: TelegramApiUser): boolean {
